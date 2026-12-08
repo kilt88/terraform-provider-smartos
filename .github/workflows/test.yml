@@ -1,0 +1,41 @@
+name: test
+on:
+  push:
+    branches: [trunk]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - run: make lint
+      - name: docs are up to date
+        run: make docs && git diff --exit-code docs
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - run: make test-unit
+  # The provider tests under each supported CLI. Lowest versions are the
+  # documented minimums.
+  cli:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cli: tofu, version: "1.6" }
+          - { cli: tofu, version: "1.13" }
+          - { cli: terraform, version: "1.5" }
+          - { cli: terraform, version: "1.17" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+        with:
+          install_args: go
+      - run: mise use -g ${{ matrix.cli == 'tofu' && 'opentofu' || 'terraform' }}@${{ matrix.version }}
+      - run: make test-${{ matrix.cli == 'tofu' && 'tofu' || 'terraform' }} ${{ matrix.cli == 'tofu' && 'TOFU' || 'TERRAFORM' }}=$(mise which ${{ matrix.cli }})

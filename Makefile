@@ -1,37 +1,46 @@
-TEST?=$$(go list ./... | grep -v 'vendor')
-HOSTNAME=coolpeoplenetworks
-NAMESPACE=com
-NAME=smartos
-BINARY=terraform-provider-${NAME}
-VERSION=0.1.0
-OS_ARCH=darwin_amd64
+# Tools (go, tofu, terraform) are pinned in mise.toml: run `mise install`.
+TOFU      ?= $(shell command -v tofu)
+TERRAFORM ?= $(shell command -v terraform)
 
-default: install
+.PHONY: build test test-unit test-tofu test-terraform testacc testacc-terraform lint docs fmt
 
 build:
-	go build -o ${BINARY}
+	go build -o terraform-provider-smartos
 
-release:
-	GOOS=darwin GOARCH=amd64 go build -o ./bin/${BINARY}_${VERSION}_darwin_amd64
-	GOOS=freebsd GOARCH=386 go build -o ./bin/${BINARY}_${VERSION}_freebsd_386
-	GOOS=freebsd GOARCH=amd64 go build -o ./bin/${BINARY}_${VERSION}_freebsd_amd64
-	GOOS=freebsd GOARCH=arm go build -o ./bin/${BINARY}_${VERSION}_freebsd_arm
-	GOOS=linux GOARCH=386 go build -o ./bin/${BINARY}_${VERSION}_linux_386
-	GOOS=linux GOARCH=amd64 go build -o ./bin/${BINARY}_${VERSION}_linux_amd64
-	GOOS=linux GOARCH=arm go build -o ./bin/${BINARY}_${VERSION}_linux_arm
-	GOOS=openbsd GOARCH=386 go build -o ./bin/${BINARY}_${VERSION}_openbsd_386
-	GOOS=openbsd GOARCH=amd64 go build -o ./bin/${BINARY}_${VERSION}_openbsd_amd64
-	GOOS=solaris GOARCH=amd64 go build -o ./bin/${BINARY}_${VERSION}_solaris_amd64
-	GOOS=windows GOARCH=386 go build -o ./bin/${BINARY}_${VERSION}_windows_386
-	GOOS=windows GOARCH=amd64 go build -o ./bin/${BINARY}_${VERSION}_windows_amd64
+## test: unit tests, then the provider tests under OpenTofu and Terraform.
+test: test-unit test-tofu test-terraform
 
-install: build
-	mkdir -p ~/.terraform.d/plugins/${HOSTNAME}/${NAMESPACE}/${NAME}/${VERSION}/${OS_ARCH}
-	mv ${BINARY} ~/.terraform.d/plugins/${HOSTNAME}/${NAMESPACE}/${NAME}/${VERSION}/${OS_ARCH}
+test-unit:
+	go test -race -count=1 ./internal/smartos/...
 
-test: 
-	go test -i $(TEST) || exit 1                                                   
-	echo $(TEST) | xargs -t -n4 go test $(TESTARGS) -timeout=30s -parallel=4                    
+# The provider tests run a real CLI against an in-memory SmartOS, so they
+# need no SmartOS host.
+test-tofu:
+	TF_ACC_TERRAFORM_PATH=$(TOFU) TF_ACC_PROVIDER_HOST=registry.opentofu.org \
+		go test -count=1 ./internal/provider/...
 
-testacc: 
-	TF_ACC=1 go test $(TEST) -v $(TESTARGS) -timeout 120m   
+test-terraform:
+	TF_ACC_TERRAFORM_PATH=$(TERRAFORM) TF_ACC_PROVIDER_HOST=registry.terraform.io \
+		go test -count=1 ./internal/provider/...
+
+## testacc: acceptance tests against a real SmartOS node (creates VMs).
+## Needs SMARTOS_ACC_HOST and friends: see internal/provider/acc_test.go.
+testacc:
+	TF_ACC=1 TF_ACC_TERRAFORM_PATH=$(TOFU) TF_ACC_PROVIDER_HOST=registry.opentofu.org \
+		go test -count=1 -v -timeout 60m -run '^TestAcc' ./internal/provider/...
+
+testacc-terraform:
+	TF_ACC=1 TF_ACC_TERRAFORM_PATH=$(TERRAFORM) TF_ACC_PROVIDER_HOST=registry.terraform.io \
+		go test -count=1 -v -timeout 60m -run '^TestAcc' ./internal/provider/...
+
+lint:
+	go vet ./...
+	test -z "$$(gofmt -l .)" || (gofmt -l . && false)
+	$(TOFU) fmt -check -recursive examples
+
+fmt:
+	gofmt -w .
+	$(TOFU) fmt -recursive examples
+
+docs:
+	TF=$(TOFU) ./scripts/gen-docs.sh

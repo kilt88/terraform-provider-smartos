@@ -1,191 +1,118 @@
-SmartOS Cluster Terraform Provider
-=========================
+# SmartOS provider for OpenTofu and Terraform
 
-<img src="https://cdn.rawgit.com/hashicorp/terraform-website/master/content/source/assets/images/logo-hashicorp.svg" width="600px">
+Manages zones and HVMs on standalone [SmartOS](https://smartos.org) nodes by
+running `vmadm` and `imgadm` over SSH in each node's global zone. No Triton
+head node is needed.
 
-NOTE: This is a preliminary checkin of a SmartOS provider that supports talking to multiple nodes in a cluster.  This is a fork (but not in the git sense) of my SmartOS provider.   The below documentation is not yet updated to reflect this provider's new capabilities.
+It works with **OpenTofu ≥ 1.6** and **Terraform ≥ 1.5**: it uses plugin
+protocol 6 and only features both CLIs share, and CI runs the full test
+suite under each.
 
+This is a fork of
+[CoolpeopleNetworks/terraform-provider-smartos](https://github.com/CoolpeopleNetworks/terraform-provider-smartos)
+(itself the successor of john-terrell/terraform-provider-smartos), ported to
+the Terraform plugin framework.
 
-Requirements
-------------
-
--	[Terraform](https://www.terraform.io/downloads.html) 0.10.x
--	[Go](https://golang.org/doc/install) 1.9 (to build the provider plugin)
-
-Using the provider
-------------------
-
-This provider can be used to provision machines with a SmartOS host via SSH.  SSH public keys are expected to already be installed on the SmartOS host in order for this provider to work.   
-
-NOTE: Currently, this provider only supports a subset of properties for SmartOS virtual machines.
-
-### Setup ###
+## Usage
 
 ```hcl
+terraform {
+  required_providers {
+    smartos = { source = "kilt88/smartos" }
+  }
+}
+
 provider "smartos" {
-    "host" = "10.99.50.60:22"
-    "user" = "root"
+  hosts = { gz1 = "gz1.example.com" }
+}
+
+data "smartos_image" "base" {
+  node_name = "gz1"
+  name      = "base-64-lts"
+  version   = "24.4.1"
+}
+
+resource "smartos_machine" "web" {
+  node_name  = "gz1"
+  alias      = "web"
+  brand      = "joyent"
+  image_uuid = data.smartos_image.base.id
+  quota      = 20
+
+  nics = [{
+    interface = "net0"
+    nic_tag   = "external"
+    ips       = ["10.0.222.222/16"]
+    gateways  = ["10.0.0.1"]
+  }]
 }
 ```
 
-The following arguments are supported.
+Host keys are verified against `~/.ssh/known_hosts`. Add each node first:
+`ssh-keyscan gz1.example.com >> ~/.ssh/known_hosts`. Authentication uses an
+ssh-agent when `SSH_AUTH_SOCK` is set, and `private_key` or `password` when
+given. Every provider argument also has a `SMARTOS_*` environment variable.
 
-- `host` - (Required) This is the address of the global zone on the SmartOS host.
-- `user` - (Required) This is the authenticated SSH user which will run provisioning commands.   Normally this is 'root'.
+See [docs/](docs/) for every argument and [examples/](examples/) for zone and
+bhyve configurations. Attribute names follow the PROPERTIES section of
+[vmadm(8)](https://smartos.org/man/8/vmadm).
 
-### Resources and Data Providers ###
+## Upgrading from the CoolpeopleNetworks provider
 
-Currently, the following data and resources are provided:
+- Source address: `kilt88/smartos`. Move existing state with
+  `tofu state replace-provider <old source> kilt88/smartos`.
+- `nics` and `disks` are attributes: write `nics = [{ ... }]`, not `nics { ... }`.
+- Host keys are now checked. Add your nodes to `known_hosts`, or set
+  `insecure_ignore_host_key = true` for throwaway hosts.
+- `user` defaults to `root`, and an ssh-agent is no longer required.
+- Provisioners get no default connection: add
+  `connection { host = self.primary_ip }`.
+- Refresh now reads the VM back, so changes made outside Terraform appear in
+  plans, and VMs deleted outside Terraform are planned for re-creation.
+- Existing VMs can be imported: `tofu import smartos_machine.web gz1/<uuid>`.
 
-- smartos_image (Data source - the images will be imported on first use by a smartos_machine stanza.)
-- smartos_machine (Resource)
+## Development
 
-NOTE: The property names supported by this provider match (as much as possible) those defined by Joyent for use with their 'vmadm' utility.   See the man page (specifically the PROPERTIES section) for that utility for more info:
+Tools are pinned in `mise.toml` (`mise install`).
 
-https://smartos.org/man/1m/vmadm
-
-Many of the properties defined in the man page are not yet supported by the provider.
-
-### Example ###
-
-The following example shows you how to configure two simple zones - one running Illumos (base-64-lts from Joyent) and the other running Ubuntu 16.04.
-
-(See the included sample.tf)
-
-```hcl
-provider "smartos" {
-    "host" = "10.99.50.60:22"
-    "user" = "root"
-}
-
-data "smartos_image" "illumos" {
-    "name" = "base-64-lts"
-    "version"  = "18.4.0"
-}
-
-data "smartos_image" "linux" {
-    "name" = "ubuntu-16.04"
-    "version"  = "20170403"
-}
-
-data "smartos_image" "linux_kvm" {
-    "name" = "ubuntu-certified-16.04"
-    "version" = "20190212"
-}
-
-resource "smartos_machine" "illumos" {
-    "alias" = "illumos"
-    "brand" = "joyent"
-    "cpu_cap" = 100
-
-    # These fields are required in order for provisioning (below) to function.
-    "customer_metadata" = {
-        "root_authorized_keys" = "... copy this from your ~/.ssh/id_rsa.pub ..."
-        "user-script" = "/usr/sbin/mdata-get root_authorized_keys > ~root/.ssh/authorized_keys"
-    }
-
-    "image_uuid" = "${data.smartos_image.illumos.id}"
-    "maintain_resolvers" = true
-    "max_physical_memory" = 512
-    "nics" = [
-        {
-            "nic_tag" = "external"
-            "ips" = ["10.0.222.222/16"]
-            "gateways" = ["10.0.0.1"]
-            "interface" = "net4"
-        }
-    ]
-    "quota" = 25
-
-    "resolvers" = ["1.1.1.1", "1.0.0.1"]
-
-    provisioner "remote-exec" {
-        inline = [
-            "pkgin -y update",
-            "pkgin -y in htop",
-        ]
-    }
-}
-
-resource "smartos_machine" "linux" {
-    "alias" = "provider-test-linux"
-    "brand" = "lx"
-    "kernel_version" = "3.16.0"
-    "cpu_cap" = 100
-
-    "customer_metadata" = {
-        # Note: this is my public SSH key...use your own.  :-)
-        "root_authorized_keys" = "... copy this from your ~/.ssh/id_rsa.pub ..."
-        "user-script" = "/usr/sbin/mdata-get root_authorized_keys > ~root/.ssh/authorized_keys"
-    }
-
-    "image_uuid" = "${data.smartos_image.linux.id}"
-    "maintain_resolvers" = true
-    "max_physical_memory" = 512
-    "nics" = [
-        {
-            "nic_tag" = "external"
-            "ips" = ["10.0.222.223/16"]
-            "gateways" = ["10.0.0.1"]
-            "interface" = "net5"
-        }
-    ]
-    "quota" = 25
-
-    "resolvers" = ["1.1.1.1", "1.0.0.1"]
-
-    provisioner "remote-exec" {
-        inline = [
-            "apt-get update",
-            "apt-get -y install htop",
-        ]
-    }
-}
-
-resource "smartos_machine" "linux-kvm" {
-    "alias" = "provider-test-linux-kvm"
-    "brand" = "kvm"
-    "kernel_version" = "3.16.0"
-    "vcpus" = 2
-
-    "customer_metadata" = {
-        # Note: this is my public SSH key...use your own.  :-)
-        "root_authorized_keys" = "... copy this from your ~/.ssh/id_rsa.pub ..."
-    }
-
-    "maintain_resolvers" = true
-    "ram" = 512
-    "nics" = [
-        {
-            "nic_tag" = "external"
-            "ips" = ["10.0.222.224/16"]
-            "gateways" = ["10.0.0.1"]
-            "interface" = "net0"
-            "model" = "virtio"
-        }
-    ]
-    "quota" = 25
-
-    "resolvers" = ["1.1.1.1", "1.0.0.1"]
-
-    "disks" = [
-        {
-            "boot" = true
-            "image_uuid" = "${data.smartos_image.linux_kvm.id}"
-            "compression" = "lz4"
-            "model" = "virtio"
-        }
-    ]
-
-    provisioner "remote-exec" {
-        inline = [
-            "apt-get update",
-            "apt-get -y install htop",
-        ]
-    }
-}
-
+```sh
+make test        # unit tests, then provider tests under OpenTofu and Terraform
+make test-tofu   # provider tests under OpenTofu only
+make lint
+make docs        # regenerate docs/ from the schema OpenTofu reports
 ```
 
-Links:
-https://learn.hashicorp.com/tutorials/terraform/provider-release-publish?utm_source=WEBSITE&utm_medium=WEB_IO&utm_offer=ARTICLE_PAGE&utm_content=DOCS
+The provider tests run real `tofu`/`terraform` plans and applies against an
+in-memory SmartOS (`internal/smartos/smartostest`), so they need no SmartOS
+host.
+
+Acceptance tests create real zones, lx zones and bhyve VMs on a SmartOS node
+and check create, update, import, drift and destroy:
+
+```sh
+export SMARTOS_ACC_HOST=127.0.0.1:2222
+export SMARTOS_ACC_PRIVATE_KEY_FILE=~/.ssh/smartos_test
+export SMARTOS_ACC_KNOWN_HOSTS_FILE=~/.ssh/known_hosts
+make testacc             # under OpenTofu; make testacc-terraform for Terraform
+```
+
+They need a test network with free addresses (`SMARTOS_ACC_NETWORK`,
+`SMARTOS_ACC_GATEWAY`, `SMARTOS_ACC_FIRST_IP`) and, for bhyve, hardware
+virtualization. Every setting is listed in `internal/provider/acc_test.go`.
+A SmartOS VM under QEMU/KVM works as the node.
+
+To try a local build, point the CLI at it with `dev_overrides` in
+`~/.tofurc` (or `~/.terraformrc`):
+
+```hcl
+provider_installation {
+  dev_overrides {
+    "kilt88/smartos" = "/path/to/terraform-provider-smartos"
+  }
+  direct {}
+}
+```
+
+## License
+
+MPL-2.0, as upstream.
