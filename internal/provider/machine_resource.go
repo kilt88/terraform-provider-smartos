@@ -1,0 +1,446 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/kilt88/terraform-provider-smartos/internal/smartos"
+)
+
+var (
+	_ resource.Resource                = &machineResource{}
+	_ resource.ResourceWithConfigure   = &machineResource{}
+	_ resource.ResourceWithImportState = &machineResource{}
+)
+
+// NewMachineResource returns the smartos_machine resource.
+func NewMachineResource() resource.Resource {
+	return &machineResource{}
+}
+
+type machineResource struct {
+	client *smartos.Client
+}
+
+type machineModel struct {
+	ID                types.String `tfsdk:"id"`
+	UUID              types.String `tfsdk:"uuid"`
+	NodeName          types.String `tfsdk:"node_name"`
+	SerialCode        types.String `tfsdk:"serial_code"`
+	Alias             types.String `tfsdk:"alias"`
+	Autoboot          types.Bool   `tfsdk:"autoboot"`
+	Brand             types.String `tfsdk:"brand"`
+	CPUCap            types.Int64  `tfsdk:"cpu_cap"`
+	CustomerMetadata  types.Map    `tfsdk:"customer_metadata"`
+	Metadata          types.Map    `tfsdk:"metadata"`
+	Disks             types.List   `tfsdk:"disks"`
+	ImageUUID         types.String `tfsdk:"image_uuid"`
+	KernelVersion     types.String `tfsdk:"kernel_version"`
+	MaintainResolvers types.Bool   `tfsdk:"maintain_resolvers"`
+	MaxPhysicalMemory types.Int64  `tfsdk:"max_physical_memory"`
+	NICs              types.List   `tfsdk:"nics"`
+	PrimaryIP         types.String `tfsdk:"primary_ip"`
+	Quota             types.Int64  `tfsdk:"quota"`
+	RAM               types.Int64  `tfsdk:"ram"`
+	Resolvers         types.List   `tfsdk:"resolvers"`
+	VCPUs             types.Int64  `tfsdk:"vcpus"`
+}
+
+// Optional+Computed attributes keep their state value when left out of the
+// configuration, so that values vmadm chose do not show up as changes.
+func keepString() []planmodifier.String {
+	return []planmodifier.String{stringplanmodifier.UseStateForUnknown()}
+}
+func keepBool() []planmodifier.Bool {
+	return []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()}
+}
+func keepInt64() []planmodifier.Int64 {
+	return []planmodifier.Int64{int64planmodifier.UseStateForUnknown()}
+}
+func keepList() []planmodifier.List {
+	return []planmodifier.List{listplanmodifier.UseStateForUnknown()}
+}
+
+func (r *machineResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_machine"
+}
+
+func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "A SmartOS zone or HVM, created with vmadm. Attribute names follow the PROPERTIES section of vmadm(8). " +
+			"Optional attributes left unset take vmadm's default, which is then kept in state.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Computed:      true,
+				Description:   "\"<node_name>/<uuid>\". Use this form with import.",
+				PlanModifiers: keepString(),
+			},
+			"uuid": schema.StringAttribute{
+				Computed:      true,
+				Description:   "The VM's UUID.",
+				PlanModifiers: keepString(),
+			},
+			"node_name": schema.StringAttribute{
+				Required:      true,
+				Description:   "Node to create the VM on: a key of the provider's hosts.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+			},
+			"serial_code": schema.StringAttribute{
+				Optional:      true,
+				Description:   "Free-form value kept only in state. Changing it replaces the VM.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+			},
+			"alias": schema.StringAttribute{
+				Required:    true,
+				Description: "Name of the VM.",
+			},
+			"autoboot": schema.BoolAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "Whether the VM boots with the node.",
+				PlanModifiers: keepBool(),
+			},
+			"brand": schema.StringAttribute{
+				Required:      true,
+				Description:   "joyent, joyent-minimal, lx, bhyve, kvm or builder.",
+				Validators:    []validator.String{stringvalidator.OneOf("joyent", "joyent-minimal", "lx", "bhyve", "kvm", "builder")},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+			},
+			"cpu_cap": schema.Int64Attribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "CPU cap, in percent of one CPU.",
+				PlanModifiers: keepInt64(),
+			},
+			"customer_metadata": schema.MapAttribute{
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     mapdefault.StaticValue(types.MapValueMust(types.StringType, nil)),
+				Description: "Metadata readable in the VM with mdata-get. Keys starting with \"" + smartos.TerraformMetadataPrefix +
+					"\" are reserved for the metadata attribute.",
+			},
+			"metadata": schema.MapAttribute{
+				ElementType: types.StringType,
+				Computed:    true,
+				Description: "customer_metadata keys starting with \"" + smartos.TerraformMetadataPrefix +
+					"\", with that prefix removed. A guest can publish values here with mdata-put.",
+			},
+			"image_uuid": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "Image of a zone (joyent, joyent-minimal, lx). HVMs take their image on a disk. Imported if not installed.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), stringplanmodifier.RequiresReplace()},
+			},
+			"kernel_version": schema.StringAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "Linux kernel version an lx zone reports. Defaults to the image's kernel_version tag.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), stringplanmodifier.RequiresReplace()},
+			},
+			"maintain_resolvers": schema.BoolAttribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "Whether vmadm keeps the zone's /etc/resolv.conf in step with resolvers.",
+				PlanModifiers: keepBool(),
+			},
+			"max_physical_memory": schema.Int64Attribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "Memory limit in MiB.",
+				PlanModifiers: keepInt64(),
+			},
+			"primary_ip": schema.StringAttribute{
+				Computed:      true,
+				Description:   "Address of the primary NIC, without prefix length. Empty for DHCP.",
+				PlanModifiers: keepString(),
+			},
+			"quota": schema.Int64Attribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "Quota on the zone's root dataset, in GiB.",
+				PlanModifiers: keepInt64(),
+			},
+			"ram": schema.Int64Attribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "Memory of an HVM in MiB. For zones it sets max_physical_memory.",
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown(), int64planmodifier.RequiresReplace()},
+			},
+			"resolvers": schema.ListAttribute{
+				ElementType:   types.StringType,
+				Optional:      true,
+				Computed:      true,
+				Description:   "DNS resolvers.",
+				PlanModifiers: keepList(),
+			},
+			"vcpus": schema.Int64Attribute{
+				Optional:      true,
+				Computed:      true,
+				Description:   "Virtual CPUs of an HVM.",
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown(), int64planmodifier.RequiresReplace()},
+			},
+			"disks": schema.ListNestedAttribute{
+				Optional:      true,
+				Description:   "Disks of an HVM. Changing them replaces the VM.",
+				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"boot":        schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: keepBool(), Description: "Boot from this disk."},
+						"compression": schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "ZFS compression, e.g. lz4 or off."},
+						"image_uuid":  schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "Image to clone the disk from. Imported if not installed."},
+						"image_size":  schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt64(), Description: "Size of the image in MiB."},
+						"model":       schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "virtio, ide or scsi."},
+						"size":        schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt64(), Description: "Size in MiB."},
+					},
+				},
+			},
+			"nics": schema.ListNestedAttribute{
+				Optional:      true,
+				Description:   "Network interfaces. Changing them replaces the VM.",
+				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"interface": schema.StringAttribute{Required: true, Description: "Interface name, e.g. net0. In lx zones netN appears as ethN; either name may be used, and import records netN."},
+						"nic_tag":   schema.StringAttribute{Required: true, Description: "NIC tag of the physical network."},
+						"ips": schema.ListAttribute{
+							ElementType: types.StringType, Required: true,
+							Description: "Addresses with prefix length, or \"dhcp\" / \"addrconf\".",
+						},
+						"gateways": schema.ListAttribute{
+							ElementType: types.StringType, Optional: true, Computed: true, PlanModifiers: keepList(),
+							Description: "Default gateways.",
+						},
+						"model":                    schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "NIC model of an HVM, e.g. virtio."},
+						"primary":                  schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: keepBool(), Description: "Whether this NIC holds the default route."},
+						"mac":                      schema.StringAttribute{Computed: true, PlanModifiers: keepString(), Description: "MAC address."},
+						"vlan_id":                  schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt64(), Description: "VLAN ID."},
+						"allow_ip_spoofing":        schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: keepBool(), Description: "Allow sending from other IP addresses."},
+						"allow_mac_spoofing":       schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: keepBool(), Description: "Allow sending from other MAC addresses."},
+						"allow_restricted_traffic": schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: keepBool(), Description: "Allow non-IP and non-ARP traffic."},
+						"vrrp_vrid":                schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt64(), Description: "VRRP virtual router ID."},
+						"vrrp_primary_ip":          schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "Source address for VRRP advertisements."},
+					},
+				},
+			},
+		},
+	}
+}
+
+func (r *machineResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	client, ok := req.ProviderData.(*smartos.Client)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected provider data", fmt.Sprintf("got %T", req.ProviderData))
+		return
+	}
+	r.client = client
+}
+
+func machineID(node, id string) string { return node + "/" + id }
+
+func parseMachineID(id string) (node, vmUUID string, err error) {
+	node, vmUUID, ok := strings.Cut(id, "/")
+	if !ok || node == "" || !smartos.ValidUUID(vmUUID) {
+		return "", "", fmt.Errorf("expected \"<node_name>/<uuid>\", got %q", id)
+	}
+	return node, vmUUID, nil
+}
+
+func (r *machineResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan machineModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	m, diags := plan.toMachine(ctx)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	node := plan.NodeName.ValueString()
+	id, err := r.client.CreateMachine(ctx, node, m)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to create machine", err.Error())
+		if id == "" {
+			return
+		}
+		// The VM exists although vmadm failed. Save it so that it is
+		// tainted and replaced, rather than leaked.
+		resp.Diagnostics.AddWarning("Machine left behind",
+			fmt.Sprintf("vmadm failed but VM %s exists on node %q; it is saved as tainted and will be replaced on the next apply.", id, node))
+	}
+
+	got, gerr := r.client.GetMachine(ctx, node, id)
+	if gerr != nil {
+		resp.Diagnostics.AddError("Unable to read machine after create", fmt.Sprintf("VM %s on node %q: %s", id, node, gerr))
+		return
+	}
+	resp.Diagnostics.Append(plan.applyResult(ctx, node, got)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *machineResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state machineModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	node, id, err := parseMachineID(state.ID.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid machine ID", err.Error())
+		return
+	}
+
+	got, err := r.client.GetMachine(ctx, node, id)
+	if errors.Is(err, smartos.ErrNotFound) {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to read machine", err.Error())
+		return
+	}
+	resp.Diagnostics.Append(state.refresh(ctx, node, got)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func (r *machineResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state machineModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	node, id, err := parseMachineID(state.ID.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid machine ID", err.Error())
+		return
+	}
+
+	u, diags := updateFor(ctx, plan, state)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := r.client.UpdateMachine(ctx, node, id, u); err != nil {
+		resp.Diagnostics.AddError("Unable to update machine", err.Error())
+		return
+	}
+
+	got, err := r.client.GetMachine(ctx, node, id)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to read machine after update", err.Error())
+		return
+	}
+	resp.Diagnostics.Append(plan.applyResult(ctx, node, got)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *machineResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state machineModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	node, id, err := parseMachineID(state.ID.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid machine ID", err.Error())
+		return
+	}
+	if err := r.client.DeleteMachine(ctx, node, id); err != nil {
+		resp.Diagnostics.AddError("Unable to delete machine", err.Error())
+	}
+}
+
+func (r *machineResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	node, id, err := parseMachineID(req.ID)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid import ID", err.Error())
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), machineID(node, id))...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("node_name"), node)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uuid"), id)...)
+}
+
+// updateFor builds the vmadm update that turns state into plan. Only the
+// attributes without RequiresReplace can differ here.
+func updateFor(ctx context.Context, plan, state machineModel) (smartos.MachineUpdate, diag.Diagnostics) {
+	var u smartos.MachineUpdate
+	var diags diag.Diagnostics
+
+	changed := func(p, s interface {
+		IsUnknown() bool
+		IsNull() bool
+	}, equal bool) bool {
+		return !p.IsUnknown() && !p.IsNull() && !equal
+	}
+	if changed(plan.Alias, state.Alias, plan.Alias.Equal(state.Alias)) {
+		u.Alias = strPtr(plan.Alias)
+	}
+	if changed(plan.Autoboot, state.Autoboot, plan.Autoboot.Equal(state.Autoboot)) {
+		u.Autoboot = boolPtr(plan.Autoboot)
+	}
+	if changed(plan.CPUCap, state.CPUCap, plan.CPUCap.Equal(state.CPUCap)) {
+		u.CPUCap = int64Ptr(plan.CPUCap)
+	}
+	if changed(plan.MaintainResolvers, state.MaintainResolvers, plan.MaintainResolvers.Equal(state.MaintainResolvers)) {
+		u.MaintainResolvers = boolPtr(plan.MaintainResolvers)
+	}
+	if changed(plan.MaxPhysicalMemory, state.MaxPhysicalMemory, plan.MaxPhysicalMemory.Equal(state.MaxPhysicalMemory)) {
+		u.MaxPhysicalMemory = int64Ptr(plan.MaxPhysicalMemory)
+	}
+	if changed(plan.Quota, state.Quota, plan.Quota.Equal(state.Quota)) {
+		u.Quota = int64Ptr(plan.Quota)
+	}
+	if changed(plan.Resolvers, state.Resolvers, plan.Resolvers.Equal(state.Resolvers)) {
+		resolvers := []string{}
+		diags.Append(plan.Resolvers.ElementsAs(ctx, &resolvers, false)...)
+		u.Resolvers = &resolvers
+	}
+
+	if !plan.CustomerMetadata.IsUnknown() && !plan.CustomerMetadata.Equal(state.CustomerMetadata) {
+		want, have := map[string]string{}, map[string]string{}
+		if !plan.CustomerMetadata.IsNull() {
+			diags.Append(plan.CustomerMetadata.ElementsAs(ctx, &want, false)...)
+		}
+		if !state.CustomerMetadata.IsNull() {
+			diags.Append(state.CustomerMetadata.ElementsAs(ctx, &have, false)...)
+		}
+		for k, v := range want {
+			if old, ok := have[k]; !ok || old != v {
+				if u.SetCustomerMetadata == nil {
+					u.SetCustomerMetadata = map[string]string{}
+				}
+				u.SetCustomerMetadata[k] = v
+			}
+		}
+		for k := range have {
+			if _, ok := want[k]; !ok {
+				u.RemoveCustomerMetadata = append(u.RemoveCustomerMetadata, k)
+			}
+		}
+	}
+	return u, diags
+}
