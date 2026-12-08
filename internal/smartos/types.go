@@ -13,10 +13,13 @@ type Machine struct {
 	UUID              string            `json:"uuid,omitempty"`
 	Alias             *string           `json:"alias,omitempty"`
 	Autoboot          *bool             `json:"autoboot,omitempty"`
+	BhyveExtraOpts    *string           `json:"bhyve_extra_opts,omitempty"`
+	Bootrom           *string           `json:"bootrom,omitempty"`
 	Brand             string            `json:"brand,omitempty"`
 	CPUCap            *int64            `json:"cpu_cap,omitempty"`
 	CustomerMetadata  map[string]string `json:"customer_metadata,omitempty"`
 	Disks             []Disk            `json:"disks,omitempty"`
+	FlexibleDiskSize  *int64            `json:"flexible_disk_size,omitempty"`
 	ImageUUID         *string           `json:"image_uuid,omitempty"`
 	KernelVersion     *string           `json:"kernel_version,omitempty"`
 	MaintainResolvers *bool             `json:"maintain_resolvers,omitempty"`
@@ -26,28 +29,56 @@ type Machine struct {
 	RAM               *int64            `json:"ram,omitempty"`
 	Resolvers         *[]string         `json:"resolvers,omitempty"`
 	VCPUs             *int64            `json:"vcpus,omitempty"`
+	VNCPassword       *string           `json:"vnc_password,omitempty"`
+	VNCPort           *int64            `json:"vnc_port,omitempty"`
 	State             string            `json:"state,omitempty"`
+	BootTimestamp     string            `json:"boot_timestamp,omitempty"`
 }
 
 // MachineUpdate is the payload for `vmadm update`. Only set fields change.
+// vmadm crashes on null values: clear a string with "" and a number with 0
+// (see the Clear* values), which vmadm treats as removing the property.
 type MachineUpdate struct {
 	Alias                  *string           `json:"alias,omitempty"`
 	Autoboot               *bool             `json:"autoboot,omitempty"`
+	BhyveExtraOpts         *string           `json:"bhyve_extra_opts,omitempty"`
+	Bootrom                *string           `json:"bootrom,omitempty"`
 	CPUCap                 *int64            `json:"cpu_cap,omitempty"`
+	FlexibleDiskSize       *int64            `json:"flexible_disk_size,omitempty"`
 	MaintainResolvers      *bool             `json:"maintain_resolvers,omitempty"`
 	MaxPhysicalMemory      *int64            `json:"max_physical_memory,omitempty"`
 	Quota                  *int64            `json:"quota,omitempty"`
+	RAM                    *int64            `json:"ram,omitempty"`
 	Resolvers              *[]string         `json:"resolvers,omitempty"`
+	VCPUs                  *int64            `json:"vcpus,omitempty"`
+	VNCPassword            *string           `json:"vnc_password,omitempty"`
+	VNCPort                *int64            `json:"vnc_port,omitempty"`
 	SetCustomerMetadata    map[string]string `json:"set_customer_metadata,omitempty"`
 	RemoveCustomerMetadata []string          `json:"remove_customer_metadata,omitempty"`
 }
 
+// Values that clear a property in a MachineUpdate.
+const (
+	ClearString = ""
+	ClearNumber = 0
+	DefaultBoot = "bios" // bootrom without a value means bios
+)
+
 // IsEmpty reports whether the update would change nothing.
 func (u MachineUpdate) IsEmpty() bool {
-	return u.Alias == nil && u.Autoboot == nil && u.CPUCap == nil &&
+	return u.Alias == nil && u.Autoboot == nil && u.BhyveExtraOpts == nil &&
+		u.Bootrom == nil && u.CPUCap == nil && u.FlexibleDiskSize == nil &&
 		u.MaintainResolvers == nil && u.MaxPhysicalMemory == nil &&
-		u.Quota == nil && u.Resolvers == nil &&
+		u.Quota == nil && u.RAM == nil && u.Resolvers == nil && u.VCPUs == nil &&
+		u.VNCPassword == nil && u.VNCPort == nil &&
 		len(u.SetCustomerMetadata) == 0 && len(u.RemoveCustomerMetadata) == 0
+}
+
+// NeedsReboot reports whether the update changes properties an HVM only
+// picks up when it restarts: its bhyve command line, memory, CPUs and VNC.
+func (u MachineUpdate) NeedsReboot() bool {
+	return u.RAM != nil || u.VCPUs != nil || u.BhyveExtraOpts != nil ||
+		u.Bootrom != nil || u.VNCPort != nil || u.VNCPassword != nil
 }
 
 // NIC is one entry of a VM's nics array.

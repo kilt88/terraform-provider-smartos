@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -27,6 +28,7 @@ var (
 	_ resource.Resource                = &machineResource{}
 	_ resource.ResourceWithConfigure   = &machineResource{}
 	_ resource.ResourceWithImportState = &machineResource{}
+	_ resource.ResourceWithModifyPlan  = &machineResource{}
 )
 
 // NewMachineResource returns the smartos_machine resource.
@@ -45,11 +47,14 @@ type machineModel struct {
 	SerialCode        types.String `tfsdk:"serial_code"`
 	Alias             types.String `tfsdk:"alias"`
 	Autoboot          types.Bool   `tfsdk:"autoboot"`
+	BhyveExtraOpts    types.String `tfsdk:"bhyve_extra_opts"`
+	Bootrom           types.String `tfsdk:"bootrom"`
 	Brand             types.String `tfsdk:"brand"`
 	CPUCap            types.Int64  `tfsdk:"cpu_cap"`
 	CustomerMetadata  types.Map    `tfsdk:"customer_metadata"`
 	Metadata          types.Map    `tfsdk:"metadata"`
 	Disks             types.List   `tfsdk:"disks"`
+	FlexibleDiskSize  types.Int64  `tfsdk:"flexible_disk_size"`
 	ImageUUID         types.String `tfsdk:"image_uuid"`
 	KernelVersion     types.String `tfsdk:"kernel_version"`
 	MaintainResolvers types.Bool   `tfsdk:"maintain_resolvers"`
@@ -60,6 +65,8 @@ type machineModel struct {
 	RAM               types.Int64  `tfsdk:"ram"`
 	Resolvers         types.List   `tfsdk:"resolvers"`
 	VCPUs             types.Int64  `tfsdk:"vcpus"`
+	VNCPassword       types.String `tfsdk:"vnc_password"`
+	VNCPort           types.Int64  `tfsdk:"vnc_port"`
 }
 
 // Optional+Computed attributes keep their state value when left out of the
@@ -180,8 +187,8 @@ func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"ram": schema.Int64Attribute{
 				Optional:      true,
 				Computed:      true,
-				Description:   "Memory of an HVM in MiB. For zones it sets max_physical_memory.",
-				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown(), int64planmodifier.RequiresReplace()},
+				Description:   "Memory of an HVM in MiB. Changing it reboots a running VM. For zones it sets max_physical_memory.",
+				PlanModifiers: keepInt64(),
 			},
 			"resolvers": schema.ListAttribute{
 				ElementType:   types.StringType,
@@ -193,8 +200,35 @@ func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"vcpus": schema.Int64Attribute{
 				Optional:      true,
 				Computed:      true,
-				Description:   "Virtual CPUs of an HVM.",
-				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown(), int64planmodifier.RequiresReplace()},
+				Description:   "Virtual CPUs of an HVM. Changing it reboots a running VM.",
+				PlanModifiers: keepInt64(),
+			},
+			"bhyve_extra_opts": schema.StringAttribute{
+				Optional:    true,
+				Description: "Extra arguments appended to the bhyve command line (bhyve only; meant for debugging). Changing it reboots a running VM.",
+			},
+			"bootrom": schema.StringAttribute{
+				Optional: true,
+				Description: "Bootrom of a bhyve VM: bios (the default) or uefi. After creation it may also be a path inside the zone root. " +
+					"Changing it reboots a running VM.",
+			},
+			"flexible_disk_size": schema.Int64Attribute{
+				Optional: true,
+				Description: "Upper bound in MiB for the space a bhyve VM's disks and their snapshots may use; at least the sum of the disk sizes. " +
+					"Snapshots need it. Changes apply live.",
+				Validators: []validator.Int64{int64validator.AtLeast(1)},
+			},
+			"vnc_port": schema.Int64Attribute{
+				Optional:    true,
+				Description: "TCP port of the HVM's VNC console: 0 or unset picks a random port, -1 disables it. Changing it reboots a running VM.",
+				Validators:  []validator.Int64{int64validator.AtLeast(-1)},
+			},
+			"vnc_password": schema.StringAttribute{
+				Optional:  true,
+				Sensitive: true,
+				Description: "Password for the HVM's VNC console, at most 8 characters. Anyone with access to the global zone can read it. " +
+					"Changing it reboots a running VM.",
+				Validators: []validator.String{stringvalidator.LengthBetween(1, 8)},
 			},
 			"disks": schema.ListNestedAttribute{
 				Optional:      true,
@@ -348,6 +382,14 @@ func (r *machineResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
+	// HVMs only pick up some changes when they restart.
+	if u.NeedsReboot() && isHVM(plan.Brand.ValueString()) {
+		if _, err := r.client.RebootMachine(ctx, node, id); err != nil {
+			resp.Diagnostics.AddError("Machine updated but not rebooted",
+				fmt.Sprintf("The new configuration of VM %s is saved but takes effect only after a reboot, which failed: %s. Reboot it with `vmadm reboot %s`.", id, err, id))
+		}
+	}
+
 	got, err := r.client.GetMachine(ctx, node, id)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to read machine after update", err.Error())
@@ -355,6 +397,26 @@ func (r *machineResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	resp.Diagnostics.Append(plan.applyResult(ctx, node, got)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func isHVM(brand string) bool { return brand == "bhyve" || brand == "kvm" }
+
+// ModifyPlan marks max_physical_memory unknown when ram changes, since
+// vmadm derives one from the other (for HVMs, ram plus overhead).
+func (r *machineResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state, config machineModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !plan.RAM.Equal(state.RAM) && config.MaxPhysicalMemory.IsNull() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("max_physical_memory"), types.Int64Unknown())...)
+	}
 }
 
 func (r *machineResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -414,6 +476,31 @@ func updateFor(ctx context.Context, plan, state machineModel) (smartos.MachineUp
 	if changed(plan.Quota, state.Quota, plan.Quota.Equal(state.Quota)) {
 		u.Quota = int64Ptr(plan.Quota)
 	}
+	if changed(plan.RAM, state.RAM, plan.RAM.Equal(state.RAM)) {
+		u.RAM = int64Ptr(plan.RAM)
+	}
+	if changed(plan.VCPUs, state.VCPUs, plan.VCPUs.Equal(state.VCPUs)) {
+		u.VCPUs = int64Ptr(plan.VCPUs)
+	}
+
+	// Optional-only attributes: removing one from the configuration clears
+	// the property, with the value vmadm takes for "unset".
+	if !plan.BhyveExtraOpts.IsUnknown() && !plan.BhyveExtraOpts.Equal(state.BhyveExtraOpts) {
+		u.BhyveExtraOpts = strOr(plan.BhyveExtraOpts, smartos.ClearString)
+	}
+	if !plan.Bootrom.IsUnknown() && !plan.Bootrom.Equal(state.Bootrom) {
+		u.Bootrom = strOr(plan.Bootrom, smartos.DefaultBoot)
+	}
+	if !plan.FlexibleDiskSize.IsUnknown() && !plan.FlexibleDiskSize.Equal(state.FlexibleDiskSize) {
+		u.FlexibleDiskSize = int64Or(plan.FlexibleDiskSize, smartos.ClearNumber)
+	}
+	if !plan.VNCPort.IsUnknown() && !plan.VNCPort.Equal(state.VNCPort) {
+		u.VNCPort = int64Or(plan.VNCPort, smartos.ClearNumber)
+	}
+	if !plan.VNCPassword.IsUnknown() && !plan.VNCPassword.Equal(state.VNCPassword) {
+		u.VNCPassword = strOr(plan.VNCPassword, smartos.ClearString)
+	}
+
 	if changed(plan.Resolvers, state.Resolvers, plan.Resolvers.Equal(state.Resolvers)) {
 		resolvers := []string{}
 		diags.Append(plan.Resolvers.ElementsAs(ctx, &resolvers, false)...)

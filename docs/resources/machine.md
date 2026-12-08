@@ -17,6 +17,11 @@ variable "ssh_public_key" {
   type = string
 }
 
+variable "vnc_password" {
+  type      = string
+  sensitive = true
+}
+
 data "smartos_image" "base" {
   node_name = "gz1"
   name      = "base-64-lts"
@@ -62,13 +67,18 @@ data "smartos_image" "ubuntu" {
   version   = "20250101"
 }
 
-# A bhyve VM: the image goes on the boot disk.
+# A bhyve VM: the image goes on the boot disk. Changing ram, vcpus, bootrom,
+# bhyve_extra_opts or the VNC settings reboots it; flexible_disk_size
+# changes live.
 resource "smartos_machine" "ubuntu" {
-  node_name = "gz1"
-  alias     = "ubuntu"
-  brand     = "bhyve"
-  ram       = 2048
-  vcpus     = 2
+  node_name          = "gz1"
+  alias              = "ubuntu"
+  brand              = "bhyve"
+  ram                = 2048
+  vcpus              = 2
+  flexible_disk_size = 40960 # room for snapshots
+  vnc_port           = 5901
+  vnc_password       = var.vnc_password
 
   disks = [
     { boot = true, image_uuid = data.smartos_image.ubuntu.id, compression = "lz4" },
@@ -96,19 +106,24 @@ resource "smartos_machine" "ubuntu" {
 ### Optional
 
 - `autoboot` (Boolean) Whether the VM boots with the node.
+- `bhyve_extra_opts` (String) Extra arguments appended to the bhyve command line (bhyve only; meant for debugging). Changing it reboots a running VM.
+- `bootrom` (String) Bootrom of a bhyve VM: bios (the default) or uefi. After creation it may also be a path inside the zone root. Changing it reboots a running VM.
 - `cpu_cap` (Number) CPU cap, in percent of one CPU.
 - `customer_metadata` (Map of String) Metadata readable in the VM with mdata-get. Keys starting with "terraform:" are reserved for the metadata attribute.
 - `disks` (Attributes List) Disks of an HVM. Changing them replaces the VM. (see [below for nested schema](#nestedatt--disks))
+- `flexible_disk_size` (Number) Upper bound in MiB for the space a bhyve VM's disks and their snapshots may use; at least the sum of the disk sizes. Snapshots need it. Changes apply live.
 - `image_uuid` (String) Image of a zone (joyent, joyent-minimal, lx). HVMs take their image on a disk. Imported if not installed.
 - `kernel_version` (String) Linux kernel version an lx zone reports. Defaults to the image's kernel_version tag.
 - `maintain_resolvers` (Boolean) Whether vmadm keeps the zone's /etc/resolv.conf in step with resolvers.
 - `max_physical_memory` (Number) Memory limit in MiB.
 - `nics` (Attributes List) Network interfaces. Changing them replaces the VM. (see [below for nested schema](#nestedatt--nics))
 - `quota` (Number) Quota on the zone's root dataset, in GiB.
-- `ram` (Number) Memory of an HVM in MiB. For zones it sets max_physical_memory.
+- `ram` (Number) Memory of an HVM in MiB. Changing it reboots a running VM. For zones it sets max_physical_memory.
 - `resolvers` (List of String) DNS resolvers.
 - `serial_code` (String) Free-form value kept only in state. Changing it replaces the VM.
-- `vcpus` (Number) Virtual CPUs of an HVM.
+- `vcpus` (Number) Virtual CPUs of an HVM. Changing it reboots a running VM.
+- `vnc_password` (String, Sensitive) Password for the HVM's VNC console, at most 8 characters. Anyone with access to the global zone can read it. Changing it reboots a running VM.
+- `vnc_port` (Number) TCP port of the HVM's VNC console: 0 or unset picks a random port, -1 disables it. Changing it reboots a running VM.
 
 ### Read-Only
 

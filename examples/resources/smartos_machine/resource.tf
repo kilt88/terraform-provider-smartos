@@ -2,6 +2,11 @@ variable "ssh_public_key" {
   type = string
 }
 
+variable "vnc_password" {
+  type      = string
+  sensitive = true
+}
+
 data "smartos_image" "base" {
   node_name = "gz1"
   name      = "base-64-lts"
@@ -47,13 +52,18 @@ data "smartos_image" "ubuntu" {
   version   = "20250101"
 }
 
-# A bhyve VM: the image goes on the boot disk.
+# A bhyve VM: the image goes on the boot disk. Changing ram, vcpus, bootrom,
+# bhyve_extra_opts or the VNC settings reboots it; flexible_disk_size
+# changes live.
 resource "smartos_machine" "ubuntu" {
-  node_name = "gz1"
-  alias     = "ubuntu"
-  brand     = "bhyve"
-  ram       = 2048
-  vcpus     = 2
+  node_name          = "gz1"
+  alias              = "ubuntu"
+  brand              = "bhyve"
+  ram                = 2048
+  vcpus              = 2
+  flexible_disk_size = 40960 # room for snapshots
+  vnc_port           = 5901
+  vnc_password       = var.vnc_password
 
   disks = [
     { boot = true, image_uuid = data.smartos_image.ubuntu.id, compression = "lz4" },

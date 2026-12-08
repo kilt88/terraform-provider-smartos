@@ -170,6 +170,24 @@ func (c *Client) UpdateMachine(ctx context.Context, node, id string, u MachineUp
 	return nil
 }
 
+// RebootMachine reboots the VM if it is running, and reports whether it
+// did. vmadm refuses to reboot a VM in any other state; a stopped VM picks
+// up its new configuration when it next starts anyway. vmadm reboot returns
+// once the VM is running again.
+func (c *Client) RebootMachine(ctx context.Context, node, id string) (bool, error) {
+	m, err := c.GetMachine(ctx, node, id)
+	if err != nil {
+		return false, err
+	}
+	if m.State != "running" {
+		return false, nil
+	}
+	if _, err := c.run(ctx, node, "vmadm reboot "+id, nil); err != nil {
+		return false, fmt.Errorf("vmadm reboot: %w", err)
+	}
+	return true, nil
+}
+
 // DeleteMachine deletes the VM. A VM that is already gone is not an error.
 func (c *Client) DeleteMachine(ctx context.Context, node, id string) error {
 	if !ValidUUID(id) {

@@ -69,6 +69,20 @@ func strPtr(v types.String) *string {
 	return &s
 }
 
+func strOr(v types.String, def string) *string {
+	if p := strPtr(v); p != nil {
+		return p
+	}
+	return &def
+}
+
+func int64Or(v types.Int64, def int64) *int64 {
+	if p := int64Ptr(v); p != nil {
+		return p
+	}
+	return &def
+}
+
 func boolPtr(v types.Bool) *bool {
 	if v.IsNull() || v.IsUnknown() {
 		return nil
@@ -147,8 +161,11 @@ func (p machineModel) toMachine(ctx context.Context) (smartos.Machine, diag.Diag
 	m := smartos.Machine{
 		Alias:             strPtr(p.Alias),
 		Autoboot:          boolPtr(p.Autoboot),
+		BhyveExtraOpts:    strPtr(p.BhyveExtraOpts),
+		Bootrom:           strPtr(p.Bootrom),
 		Brand:             p.Brand.ValueString(),
 		CPUCap:            int64Ptr(p.CPUCap),
+		FlexibleDiskSize:  int64Ptr(p.FlexibleDiskSize),
 		ImageUUID:         strPtr(p.ImageUUID),
 		KernelVersion:     strPtr(p.KernelVersion),
 		MaintainResolvers: boolPtr(p.MaintainResolvers),
@@ -156,6 +173,8 @@ func (p machineModel) toMachine(ctx context.Context) (smartos.Machine, diag.Diag
 		Quota:             int64Ptr(p.Quota),
 		RAM:               int64Ptr(p.RAM),
 		VCPUs:             int64Ptr(p.VCPUs),
+		VNCPassword:       strPtr(p.VNCPassword),
+		VNCPort:           int64Ptr(p.VNCPort),
 	}
 	if !p.CustomerMetadata.IsNull() && !p.CustomerMetadata.IsUnknown() {
 		m.CustomerMetadata = map[string]string{}
@@ -269,6 +288,17 @@ func (p *machineModel) merge(ctx context.Context, mode mergeMode, node string, m
 	p.Quota = pick(mode, p.Quota, int64Value(m.Quota))
 	p.RAM = pick(mode, p.RAM, int64Value(m.RAM))
 	p.VCPUs = pick(mode, p.VCPUs, int64Value(m.VCPUs))
+	p.BhyveExtraOpts = pick(mode, p.BhyveExtraOpts, strValue(m.BhyveExtraOpts))
+	// bios is the default bootrom, which vmadm reports once it has been set:
+	// it matches a configuration that leaves bootrom out.
+	bootrom := strValue(m.Bootrom)
+	if p.Bootrom.IsNull() && bootrom.ValueString() == smartos.DefaultBoot {
+		bootrom = types.StringNull()
+	}
+	p.Bootrom = pick(mode, p.Bootrom, bootrom)
+	p.FlexibleDiskSize = pick(mode, p.FlexibleDiskSize, int64Value(m.FlexibleDiskSize))
+	p.VNCPassword = pick(mode, p.VNCPassword, strValue(m.VNCPassword))
+	p.VNCPort = pick(mode, p.VNCPort, int64Value(m.VNCPort))
 	var resolvers []string
 	if m.Resolvers != nil {
 		resolvers = *m.Resolvers

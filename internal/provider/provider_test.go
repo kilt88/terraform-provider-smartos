@@ -286,6 +286,113 @@ func TestMachineLX(t *testing.T) {
 	}
 }
 
+func bhyveConfig(ram, vcpus, flex int, extra string) string {
+	return providerBlock + fmt.Sprintf(`
+resource "smartos_machine" "vm" {
+  node_name = "gz1"
+  alias     = "bhyve"
+  brand     = "bhyve"
+  ram       = %d
+  vcpus     = %d
+  disks     = [{ boot = true, image_uuid = %q }]
+  nics      = [{ interface = "net0", nic_tag = "admin", ips = ["dhcp"] }]
+  %s
+  %s
+}
+`, ram, vcpus, hvmImage, map[bool]string{true: fmt.Sprintf("flexible_disk_size = %d", flex)}[flex > 0], extra)
+}
+
+const bhyveExtras = `
+  bootrom          = "uefi"
+  bhyve_extra_opts = "-w"
+  vnc_port         = 5901
+  vnc_password     = "secret12"
+`
+
+// TestMachineBhyveUpdates: ram and vcpus change in place with a reboot of
+// a running VM; flexible_disk_size changes live; removing the bhyve options
+// clears them; import reads them back.
+func TestMachineBhyveUpdates(t *testing.T) {
+	fake := newFake()
+	sameUUID := statecheck.CompareValue(compare.ValuesSame())
+	var id string
+	vm := func() map[string]any { return fake.VM("gz1", id) }
+	update := plancheck.ExpectResourceAction("smartos_machine.vm", plancheck.ResourceActionUpdate)
+	expect := func(want int, check func(map[string]any) error) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if got := fake.Reboots[id]; got != want {
+				return fmt.Errorf("%d reboots, want %d", got, want)
+			}
+			if check != nil {
+				return check(vm())
+			}
+			return nil
+		}
+	}
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories(fake),
+		Steps: []resource.TestStep{
+			{
+				Config: bhyveConfig(1024, 1, 20480, bhyveExtras),
+				ConfigStateChecks: []statecheck.StateCheck{
+					sameUUID.AddStateValue("smartos_machine.vm", tfjsonpath.New("uuid")),
+					statecheck.ExpectKnownValue("smartos_machine.vm", tfjsonpath.New("max_physical_memory"), knownvalue.Int64Exact(2304)),
+				},
+				Check: func(s *terraform.State) error {
+					id = s.RootModule().Resources["smartos_machine.vm"].Primary.Attributes["uuid"]
+					v := vm()
+					if v["bootrom"] != "uefi" || v["bhyve_extra_opts"] != "-w" || v["vnc_port"] != 5901.0 || v["vnc_password"] != "secret12" || v["flexible_disk_size"] != 20480.0 {
+						return fmt.Errorf("created with %v", v)
+					}
+					return nil
+				},
+			},
+			{
+				Config:           bhyveConfig(2048, 2, 20480, bhyveExtras),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
+				ConfigStateChecks: []statecheck.StateCheck{
+					sameUUID.AddStateValue("smartos_machine.vm", tfjsonpath.New("uuid")),
+					statecheck.ExpectKnownValue("smartos_machine.vm", tfjsonpath.New("max_physical_memory"), knownvalue.Int64Exact(3328)),
+				},
+				Check: expect(1, func(v map[string]any) error {
+					if v["ram"] != 2048.0 || v["vcpus"] != 2.0 {
+						return fmt.Errorf("not resized: %v", v)
+					}
+					return nil
+				}),
+			},
+			{
+				Config:           bhyveConfig(2048, 2, 40960, bhyveExtras),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
+				Check:            expect(1, nil), // live: no reboot
+			},
+			{
+				Config:           bhyveConfig(2048, 2, 0, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
+				Check: expect(2, func(v map[string]any) error {
+					if v["bootrom"] != "bios" {
+						return fmt.Errorf("bootrom %v, want bios", v["bootrom"])
+					}
+					for _, k := range []string{"bhyve_extra_opts", "vnc_port", "vnc_password", "flexible_disk_size"} {
+						if _, ok := v[k]; ok {
+							return fmt.Errorf("%s not cleared: %v", k, v[k])
+						}
+					}
+					return nil
+				}),
+			},
+			{
+				PreConfig:        func() { fake.SetVM("gz1", id, map[string]any{"state": "stopped"}) },
+				Config:           bhyveConfig(2048, 4, 0, bhyveExtras),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
+				Check:            expect(2, nil), // stopped: no reboot
+			},
+			{ResourceName: "smartos_machine.vm", ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
 // failingCreate lets vmadm create the VM, then reports failure, as when
 // provisioning times out.
 type failingCreate struct {

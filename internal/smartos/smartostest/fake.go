@@ -33,11 +33,13 @@ type Runner struct {
 	Commands []string
 	// Fail makes the next command starting with this prefix exit 1.
 	Fail map[string]string
+	// Reboots counts `vmadm reboot` per VM.
+	Reboots map[string]int
 }
 
 // New returns a Runner with empty nodes of the given names.
 func New(nodes ...string) *Runner {
-	r := &Runner{Nodes: map[string]*Node{}, Fail: map[string]string{}}
+	r := &Runner{Nodes: map[string]*Node{}, Fail: map[string]string{}, Reboots: map[string]int{}}
 	for _, n := range nodes {
 		r.Nodes[n] = &Node{VMs: map[string]map[string]any{}, Installed: map[string]Image{}, Available: map[string]Image{}}
 	}
@@ -127,6 +129,16 @@ func (r *Runner) Run(_ context.Context, nodeName, cmd string, stdin []byte) ([]b
 			return fail(cmd, "Unable to find VM "+args[2])
 		}
 		return update(vm, cmd, stdin)
+	case "vmadm reboot":
+		vm := node.VMs[args[2]]
+		if vm == nil {
+			return fail(cmd, "Unable to find VM "+args[2])
+		}
+		if vm["state"] != "running" {
+			return fail(cmd, fmt.Sprintf("Cannot reboot vm from state %q, must be \"running\"", vm["state"]))
+		}
+		r.Reboots[args[2]]++
+		return nil, []byte("Successfully completed reboot for VM " + args[2] + "\n"), nil
 	case "vmadm delete":
 		if node.VMs[args[2]] == nil {
 			return fail(cmd, "Unable to find VM "+args[2])
@@ -206,9 +218,15 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 	setDefault(vm, "customer_metadata", map[string]any{})
 	setDefault(vm, "quota", 10.0)
 	vm["state"] = "running"
-	if mem, ok := vm["ram"]; ok {
-		setDefault(vm, "max_physical_memory", mem)
+	hvm := vm["brand"] == "bhyve" || vm["brand"] == "kvm"
+	if mem, ok := vm["ram"].(float64); ok {
+		if hvm {
+			setDefault(vm, "max_physical_memory", mem+hvmOverhead)
+		} else {
+			setDefault(vm, "max_physical_memory", mem)
+		}
 	}
+	clearDefaults(vm)
 	setDefault(vm, "max_physical_memory", 256.0)
 
 	nics, _ := vm["nics"].([]any)
@@ -283,6 +301,15 @@ func update(vm map[string]any, cmd string, stdin []byte) ([]byte, []byte, error)
 			vm[k] = v
 		}
 	}
+	// Like vmadm: an HVM's memory limit follows its ram.
+	if mem, ok := u["ram"].(float64); ok {
+		if vm["brand"] == "bhyve" || vm["brand"] == "kvm" {
+			vm["max_physical_memory"] = mem + hvmOverhead
+		} else {
+			vm["max_physical_memory"] = mem
+		}
+	}
+	clearDefaults(vm)
 	return nil, []byte("Successfully updated VM\n"), nil
 }
 
@@ -300,6 +327,24 @@ func listImages(images map[string]Image, filters []string) ([]byte, []byte, erro
 	}
 	b, _ := json.Marshal(out)
 	return b, nil, nil
+}
+
+// hvmOverhead is what vmadm adds to an HVM's ram for max_physical_memory.
+const hvmOverhead = 1280
+
+// clearDefaults drops properties set to the value meaning "unset", which
+// vmadm leaves out of `vmadm get`: "" and 0. (bootrom set to bios stays.)
+func clearDefaults(vm map[string]any) {
+	for _, k := range []string{"bhyve_extra_opts", "vnc_password"} {
+		if vm[k] == "" {
+			delete(vm, k)
+		}
+	}
+	for _, k := range []string{"flexible_disk_size", "vnc_port"} {
+		if vm[k] == 0.0 {
+			delete(vm, k)
+		}
+	}
 }
 
 func asList(v any) []any {

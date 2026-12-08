@@ -335,8 +335,39 @@ resource "smartos_machine" "lx_explicit" {
 	})
 }
 
-// TestAccMachineBhyve covers an HVM with an image disk and a blank disk.
-// The node needs hardware virtualization (nested, when it is itself a VM).
+func accBhyveConfig(alias, ip string, ram, vcpus, flex int, extras bool) string {
+	opts := ""
+	if extras {
+		opts = `
+  bootrom          = "bios"
+  bhyve_extra_opts = "-w"
+  vnc_port         = 5909
+  vnc_password     = "accpass1"`
+	}
+	if flex > 0 {
+		opts += fmt.Sprintf("\n  flexible_disk_size = %d", flex)
+	}
+	return accProviderBlock() + fmt.Sprintf(`
+resource "smartos_machine" "hvm" {
+  node_name = %q
+  alias     = %q
+  brand     = "bhyve"
+  ram       = %d
+  vcpus     = %d
+  disks = [
+    { boot = true, image_uuid = %q, model = "virtio" },
+    { size = 1024, model = "virtio" },
+  ]
+  nics = [%s]%s
+}
+`, accNode, alias, ram, vcpus, accEnv("SMARTOS_ACC_HVM_IMAGE", "87c41524-c567-43cd-a29a-485e194e2ab2"), accNIC(ip), opts)
+}
+
+// TestAccMachineBhyve covers an HVM with an image disk and a blank disk,
+// the bhyve-only options, and in-place resizing: ram and vcpus must reboot
+// the VM (seen in boot_timestamp) rather than replace it, while
+// flexible_disk_size applies live. The node needs hardware virtualization
+// (nested, when it is itself a VM).
 func TestAccMachineBhyve(t *testing.T) {
 	accPreCheck(t)
 	if os.Getenv("SMARTOS_ACC_SKIP_HVM") != "" {
@@ -345,47 +376,97 @@ func TestAccMachineBhyve(t *testing.T) {
 	t.Parallel()
 	c := accClient(t)
 	alias := "tf-acc-" + acctest.RandString(6)
+	ip := accIP(t)
+	sameUUID := statecheck.CompareValue(compare.ValuesSame())
+	update := plancheck.ExpectResourceAction("smartos_machine.hvm", plancheck.ResourceActionUpdate)
+	var id, booted string
+
+	get := func() (*smartos.Machine, error) { return c.GetMachine(context.Background(), accNode, id) }
+	// rebooted checks whether the VM restarted since the last check.
+	rebooted := func(want bool, check func(*smartos.Machine) error) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			m, err := get()
+			if err != nil {
+				return err
+			}
+			if m.State != "running" {
+				return fmt.Errorf("VM is %q, not running", m.State)
+			}
+			if did := m.BootTimestamp != booted; did != want {
+				return fmt.Errorf("rebooted = %v, want %v (boot_timestamp %s, was %s)", did, want, m.BootTimestamp, booted)
+			}
+			booted = m.BootTimestamp
+			if check != nil {
+				return check(m)
+			}
+			return nil
+		}
+	}
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: accFactories(),
 		CheckDestroy:             accCheckDestroyed(t, c),
 		Steps: []resource.TestStep{
 			{
-				Config: accProviderBlock() + fmt.Sprintf(`
-resource "smartos_machine" "hvm" {
-  node_name = %q
-  alias     = %q
-  brand     = "bhyve"
-  ram       = 1024
-  vcpus     = 1
-  disks = [
-    { boot = true, image_uuid = %q, model = "virtio" },
-    { size = 1024, model = "virtio" },
-  ]
-  nics = [%s]
-}
-`, accNode, alias, accEnv("SMARTOS_ACC_HVM_IMAGE", "87c41524-c567-43cd-a29a-485e194e2ab2"), accNIC(accIP(t))),
+				Config: accBhyveConfig(alias, ip, 1024, 1, 12288, true),
 				ConfigStateChecks: []statecheck.StateCheck{
+					sameUUID.AddStateValue("smartos_machine.hvm", tfjsonpath.New("uuid")),
 					statecheck.ExpectKnownValue("smartos_machine.hvm", tfjsonpath.New("disks").AtSliceIndex(0).AtMapKey("size"), knownvalue.NotNull()),
 					statecheck.ExpectKnownValue("smartos_machine.hvm", tfjsonpath.New("disks").AtSliceIndex(1).AtMapKey("boot"), knownvalue.Bool(false)),
-					statecheck.ExpectKnownValue("smartos_machine.hvm", tfjsonpath.New("max_physical_memory"), knownvalue.NotNull()),
+					statecheck.ExpectKnownValue("smartos_machine.hvm", tfjsonpath.New("nics").AtSliceIndex(0).AtMapKey("model"), knownvalue.StringExact("virtio")),
 				},
-				Check: func(s *terraform.State) error {
-					id, err := accVMID(s, "smartos_machine.hvm")
+				Check: func(s *terraform.State) (err error) {
+					if id, err = accVMID(s, "smartos_machine.hvm"); err != nil {
+						return err
+					}
+					m, err := get()
 					if err != nil {
 						return err
 					}
-					m, err := c.GetMachine(context.Background(), accNode, id)
-					if err != nil {
-						return err
-					}
-					if m.State != "running" {
-						return fmt.Errorf("bhyve VM is %q, not running", m.State)
+					booted = m.BootTimestamp
+					if m.State != "running" || *m.BhyveExtraOpts != "-w" || *m.VNCPort != 5909 || *m.VNCPassword != "accpass1" || *m.FlexibleDiskSize != 12288 {
+						return fmt.Errorf("created as %+v", m)
 					}
 					return nil
 				},
 			},
-			{ResourceName: "smartos_machine.hvm", ImportState: true, ImportStateVerify: true},
+			{
+				Config:           accBhyveConfig(alias, ip, 2048, 2, 12288, true),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
+				ConfigStateChecks: []statecheck.StateCheck{
+					sameUUID.AddStateValue("smartos_machine.hvm", tfjsonpath.New("uuid")),
+				},
+				Check: rebooted(true, func(m *smartos.Machine) error {
+					if *m.RAM != 2048 || *m.VCPUs != 2 {
+						return fmt.Errorf("not resized: ram %d, vcpus %d", *m.RAM, *m.VCPUs)
+					}
+					return nil
+				}),
+			},
+			{
+				Config:           accBhyveConfig(alias, ip, 2048, 2, 16384, true),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
+				Check: rebooted(false, func(m *smartos.Machine) error {
+					if *m.FlexibleDiskSize != 16384 {
+						return fmt.Errorf("flexible_disk_size %d", *m.FlexibleDiskSize)
+					}
+					return nil
+				}),
+			},
+			{
+				Config:           accBhyveConfig(alias, ip, 2048, 2, 0, false),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
+				Check: rebooted(true, func(m *smartos.Machine) error {
+					if m.BhyveExtraOpts != nil || m.VNCPort != nil || m.VNCPassword != nil || m.FlexibleDiskSize != nil || m.Bootrom == nil || *m.Bootrom != "bios" {
+						return fmt.Errorf("options not cleared: %+v", m)
+					}
+					return nil
+				}),
+			},
+			{
+				Config: accBhyveConfig(alias, ip, 2048, 2, 16384, true),
+			},
+			{ResourceName: "smartos_machine.hvm", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"bootrom"}},
 		},
 	})
 }
