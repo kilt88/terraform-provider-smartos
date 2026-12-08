@@ -29,7 +29,8 @@ TF
 # The schema is keyed by the full source address, whose host differs between
 # OpenTofu and Terraform. tfplugindocs only finds a bare short name (or a
 # hashicorp/ address), so re-key it as "smartos".
-(cd "$work" && TF_CLI_CONFIG_FILE="$work/cli.rc" "$TF" providers schema -json) |
+# Run from the repository (with -chdir) so a mise shim finds mise.toml.
+(cd "$root" && TF_CLI_CONFIG_FILE="$work/cli.rc" "$TF" -chdir="$work" providers schema -json) |
   jq '.provider_schemas |= with_entries(select(.key | endswith("/kilt88/smartos")) | .key = "smartos")' \
   > "$work/schema.json"
 
