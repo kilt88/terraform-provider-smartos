@@ -3,6 +3,7 @@ package smartos_test
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
 	"testing"
 
@@ -74,6 +75,39 @@ func TestMachineLifecycle(t *testing.T) {
 	}
 	if err := c.DeleteMachine(ctx, "gz1", id); err != nil {
 		t.Errorf("deleting a deleted VM: %v", err)
+	}
+}
+
+func TestCreateAssignsDistinctMACs(t *testing.T) {
+	ctx := context.Background()
+	c, fake := newClient()
+	macs := map[string]bool{}
+	for range 20 {
+		id, err := c.CreateMachine(ctx, "gz1", smartos.Machine{
+			Brand: "joyent", ImageUUID: ptr(imageUUID),
+			NICs: []smartos.NIC{{Interface: "net0", NICTag: "admin", IPs: []string{"dhcp"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mac := fake.VM("gz1", id)["nics"].([]any)[0].(map[string]any)["mac"].(string)
+		hw, err := net.ParseMAC(mac)
+		if err != nil || hw[0]&0x03 != 0x02 {
+			t.Errorf("MAC %q is not locally administered unicast", mac)
+		}
+		if macs[mac] {
+			t.Errorf("MAC %s assigned twice", mac)
+		}
+		macs[mac] = true
+	}
+
+	// A MAC given by the caller is kept.
+	id, err := c.CreateMachine(ctx, "gz1", smartos.Machine{
+		Brand: "joyent", ImageUUID: ptr(imageUUID),
+		NICs: []smartos.NIC{{Interface: "net0", NICTag: "admin", IPs: []string{"dhcp"}, MAC: "02:00:00:00:00:01"}},
+	})
+	if err != nil || fake.VM("gz1", id)["nics"].([]any)[0].(map[string]any)["mac"] != "02:00:00:00:00:01" {
+		t.Errorf("caller's MAC not kept: %v", err)
 	}
 }
 

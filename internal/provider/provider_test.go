@@ -212,7 +212,7 @@ resource "smartos_machine" "vm" {
     { boot = true, image_uuid = %q, compression = "lz4" },
     { size = 20480 },
   ]
-  nics = [{ interface = "net0", nic_tag = "admin", ips = ["dhcp"], model = "virtio" }]
+  nics = [{ interface = "net0", nic_tag = "admin", ips = ["dhcp"] }]
 }
 `, hvmImage),
 			ConfigStateChecks: []statecheck.StateCheck{
@@ -221,6 +221,7 @@ resource "smartos_machine" "vm" {
 				statecheck.ExpectKnownValue("smartos_machine.vm", tfjsonpath.New("disks").AtSliceIndex(1).AtMapKey("image_uuid"), knownvalue.Null()),
 				statecheck.ExpectKnownValue("smartos_machine.vm", tfjsonpath.New("image_uuid"), knownvalue.Null()),
 				statecheck.ExpectKnownValue("smartos_machine.vm", tfjsonpath.New("primary_ip"), knownvalue.StringExact("")),
+				statecheck.ExpectKnownValue("smartos_machine.vm", tfjsonpath.New("nics").AtSliceIndex(0).AtMapKey("model"), knownvalue.StringExact("virtio")),
 			},
 			Check: func(*terraform.State) error {
 				if _, ok := fake.Nodes["gz1"].Installed[hvmImage]; !ok {

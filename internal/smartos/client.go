@@ -3,9 +3,11 @@ package smartos
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"strings"
 
@@ -70,6 +72,28 @@ func (c *Client) CreateMachine(ctx context.Context, node string, m Machine) (str
 		}
 	}
 
+	// vmadm can hand the same MAC to VMs created at the same moment, which
+	// then fail with "MAC address is already in use": pick them here.
+	for i := range m.NICs {
+		if m.NICs[i].MAC == "" {
+			mac, err := randomMAC()
+			if err != nil {
+				return "", err
+			}
+			m.NICs[i].MAC = mac
+		}
+	}
+
+	// vmadm requires a model on every NIC of an HVM; default it as Triton does.
+	if m.Brand == "bhyve" || m.Brand == "kvm" {
+		for i := range m.NICs {
+			if m.NICs[i].Model == nil || *m.NICs[i].Model == "" {
+				virtio := "virtio"
+				m.NICs[i].Model = &virtio
+			}
+		}
+	}
+
 	if m.UUID == "" {
 		m.UUID = uuid.NewString()
 	}
@@ -84,6 +108,17 @@ func (c *Client) CreateMachine(ctx context.Context, node string, m Machine) (str
 		return "", fmt.Errorf("vmadm create: %w", err)
 	}
 	return m.UUID, nil
+}
+
+// randomMAC returns a random locally administered unicast MAC address, the
+// kind vmadm generates.
+func randomMAC() (string, error) {
+	b := make([]byte, 6)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generating a MAC address: %w", err)
+	}
+	b[0] = b[0]&^0x01 | 0x02
+	return net.HardwareAddr(b).String(), nil
 }
 
 // MachineExists reports whether a VM with this UUID exists on the node.

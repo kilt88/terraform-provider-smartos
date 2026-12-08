@@ -227,7 +227,7 @@ func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 							ElementType: types.StringType, Optional: true, Computed: true, PlanModifiers: keepList(),
 							Description: "Default gateways.",
 						},
-						"model":                    schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "NIC model of an HVM, e.g. virtio."},
+						"model":                    schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "NIC model of an HVM. Defaults to virtio."},
 						"primary":                  schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: keepBool(), Description: "Whether this NIC holds the default route."},
 						"mac":                      schema.StringAttribute{Computed: true, PlanModifiers: keepString(), Description: "MAC address."},
 						"vlan_id":                  schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt64(), Description: "VLAN ID."},

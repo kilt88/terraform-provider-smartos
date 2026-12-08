@@ -194,6 +194,14 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 			}
 		}
 	}
+	if vm["brand"] == "bhyve" || vm["brand"] == "kvm" {
+		nics, _ := vm["nics"].([]any)
+		for _, n := range nics {
+			if _, ok := n.(map[string]any)["model"]; !ok {
+				return fail(cmd, "missing .model option for NIC")
+			}
+		}
+	}
 	setDefault(vm, "autoboot", true)
 	setDefault(vm, "customer_metadata", map[string]any{})
 	setDefault(vm, "quota", 10.0)
@@ -216,8 +224,7 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 			ip, _, _ := strings.Cut(ips[0].(string), "/")
 			nic["ip"] = ip
 		}
-		nic["mac"] = fmt.Sprintf("90:b8:d0:00:00:%02x", i)
-		setDefault(nic, "model", "virtio")
+		setDefault(nic, "mac", fmt.Sprintf("90:b8:d0:00:00:%02x", i))
 		if i == 0 && !hasPrimary {
 			nic["primary"] = true
 		}
@@ -234,6 +241,17 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 			}
 			setDefault(disk, "image_size", 10240.0)
 			setDefault(disk, "size", disk["image_size"])
+		}
+	}
+
+	// Like the VNIC layer: a MAC in use by another VM is refused.
+	for otherID, other := range node.VMs {
+		for _, on := range asList(other["nics"]) {
+			for _, n := range nics {
+				if on.(map[string]any)["mac"] == n.(map[string]any)["mac"] {
+					return fail(cmd, "dladm: vnic creation failed: MAC address is already in use (by "+otherID+")")
+				}
+			}
 		}
 	}
 
@@ -282,6 +300,11 @@ func listImages(images map[string]Image, filters []string) ([]byte, []byte, erro
 	}
 	b, _ := json.Marshal(out)
 	return b, nil, nil
+}
+
+func asList(v any) []any {
+	l, _ := v.([]any)
+	return l
 }
 
 func setDefault(m map[string]any, k string, v any) {

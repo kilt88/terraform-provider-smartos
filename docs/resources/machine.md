@@ -145,7 +145,7 @@ Optional:
 - `allow_mac_spoofing` (Boolean) Allow sending from other MAC addresses.
 - `allow_restricted_traffic` (Boolean) Allow non-IP and non-ARP traffic.
 - `gateways` (List of String) Default gateways.
-- `model` (String) NIC model of an HVM, e.g. virtio.
+- `model` (String) NIC model of an HVM. Defaults to virtio.
 - `primary` (Boolean) Whether this NIC holds the default route.
 - `vlan_id` (Number) VLAN ID.
 - `vrrp_primary_ip` (String) Source address for VRRP advertisements.
