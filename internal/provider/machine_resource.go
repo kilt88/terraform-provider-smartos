@@ -20,6 +20,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kilt88/terraform-provider-smartos/internal/smartos"
 )
@@ -404,7 +405,15 @@ func isHVM(brand string) bool { return brand == "bhyve" || brand == "kvm" }
 // ModifyPlan marks max_physical_memory unknown when ram changes, since
 // vmadm derives one from the other (for HVMs, ram plus overhead).
 func (r *machineResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	if req.State.Raw.IsNull() {
+		var plan machineModel
+		resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+		if !resp.Diagnostics.HasError() {
+			r.warnNestedUbuntu(ctx, plan, &resp.Diagnostics)
+		}
 		return
 	}
 	var plan, state, config machineModel
@@ -417,6 +426,71 @@ func (r *machineResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if !plan.RAM.Equal(state.RAM) && config.MaxPhysicalMemory.IsNull() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("max_physical_memory"), types.Int64Unknown())...)
 	}
+}
+
+// warnNestedUbuntu warns before creating an Ubuntu HVM on a node that is
+// itself a VM. Under nested virtualization Ubuntu 24.04's kernel (6.17 HWE)
+// hangs early in boot and never reaches the network, while Debian 12's 6.1
+// kernel boots normally on the same node. Checks that cannot run only log,
+// never fail.
+func (r *machineResource) warnNestedUbuntu(ctx context.Context, plan machineModel, diags *diag.Diagnostics) {
+	brand := plan.Brand.ValueString()
+	if r.client == nil || (brand != "bhyve" && brand != "kvm") || plan.NodeName.IsUnknown() {
+		return
+	}
+	image := bootImage(ctx, plan)
+	if image == "" {
+		return
+	}
+	node := plan.NodeName.ValueString()
+	info, err := r.client.NodeInfo(ctx, node)
+	if err != nil {
+		tflog.Debug(ctx, "skipping nested virtualization check", map[string]any{"node": node, "error": err.Error()})
+		return
+	}
+	hypervisor := info.Hypervisor()
+	if hypervisor == "" {
+		return
+	}
+	name, err := r.client.ImageName(ctx, node, image)
+	if err != nil {
+		tflog.Debug(ctx, "skipping nested virtualization check", map[string]any{"image": image, "error": err.Error()})
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(name), "ubuntu") {
+		return
+	}
+	diags.AddAttributeWarning(path.Root("disks"), "Ubuntu guest on a nested SmartOS node",
+		fmt.Sprintf("Node %q is itself a virtual machine (%s), so this %s VM runs nested. Ubuntu images (%s) "+
+			"usually hang early in boot there and never reach the network, so provisioners time out. This "+
+			"does not happen on bare-metal SmartOS. Use bare metal, or another distribution such as Debian, "+
+			"for nested testing.",
+			node, hypervisor, brand, name))
+}
+
+// bootImage returns the image on the boot disk of a planned HVM (or on its
+// first disk with an image), or "" when it has none or it is not yet known.
+func bootImage(ctx context.Context, plan machineModel) string {
+	if plan.Disks.IsNull() || plan.Disks.IsUnknown() {
+		return ""
+	}
+	var disks []diskModel
+	if d := plan.Disks.ElementsAs(ctx, &disks, false); d.HasError() {
+		return ""
+	}
+	image := ""
+	for _, d := range disks {
+		if d.ImageUUID.IsNull() || d.ImageUUID.IsUnknown() {
+			continue
+		}
+		if d.Boot.ValueBool() {
+			return d.ImageUUID.ValueString()
+		}
+		if image == "" {
+			image = d.ImageUUID.ValueString()
+		}
+	}
+	return image
 }
 
 func (r *machineResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

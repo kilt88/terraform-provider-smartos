@@ -10,6 +10,7 @@ import (
 	"net"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 )
@@ -20,6 +21,9 @@ var ErrNotFound = errors.New("not found")
 // Client manages VMs and images on SmartOS nodes through a Runner.
 type Client struct {
 	Runner Runner
+
+	mu       sync.Mutex
+	nodeInfo map[string]NodeInfo
 }
 
 // Image identifies an image installed on, or available to, a node.
