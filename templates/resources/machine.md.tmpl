@@ -47,26 +47,29 @@ resource "smartos_machine" "alpine" {
 
 ## Tested images
 
-The newest image of each of these was created, checked for a clean plan, imported and destroyed with this provider. LX zones were also logged into with `remote-exec` to check the SSH key, `user-script` and network.
+The newest image of each of these was created, checked for a clean plan, imported and destroyed with this provider, on a bare-metal SmartOS node (Dell PowerEdge R710, Intel Xeon X5670). Each guest was then logged into over SSH to check the key, the `user-script` (or `cloud-init:user-data` on NoCloud images) and the network.
 
 | Brand | Image | Version | Result |
 |---|---|---|---|
-| `lx` | `void` | 20250407 | Boots, key, user-script and network work |
-| `lx` | `alpine-3.21.3` | 20250407 | Boots, key, user-script and network work |
-| `lx` | `rocky-9.5` | 20250407 | Boots, key, user-script and network work |
-| `lx` | `almalinux-9.5` | 20250407 | Boots, key, user-script and network work |
-| `lx` | `centos-9` (CentOS Stream 9) | 20250407 | Boots, key, user-script and network work |
-| `lx` | `centos-stream-9` | 20250120 | Boots, key, user-script and network work |
-| `bhyve` | `debian-13` | 20260430 | Provider checks pass; guest not booted (nested test node) |
-| `bhyve` | `rocky-10` | 20260430 | Provider checks pass; guest not booted (nested test node) |
-| `bhyve` | `almalinux-10` | 20260430 | Provider checks pass; guest boot not checked |
-| `bhyve` | `oraclelinux-10` | 20260430 | Provider checks pass; guest not booted (nested test node) |
-| `bhyve` | `alpine-3.23-nocloud` | 20260501 | Provider checks pass, NoCloud disk and uefi handled; guest not booted (nested test node) |
-| `bhyve` | `talos-1.12-nocloud` | 20260430 | Provider checks pass, NoCloud disk and uefi handled; guest not booted (nested test node) |
-| `bhyve` | `debian-13.3-nocloud` | 20260501 | Provider checks pass, NoCloud disk and uefi handled; guest not booted (nested test node) |
-| `bhyve` | `debian-13` (requires uefi, not NoCloud) | 20260414 | Provider checks pass, uefi handled; guest not booted (nested test node) |
+| `lx` | `void` | 20250407 | Works |
+| `lx` | `alpine-3.21.3` | 20250407 | Works |
+| `lx` | `rocky-9.5` | 20250407 | Works |
+| `lx` | `almalinux-9.5` | 20250407 | Works |
+| `lx` | `centos-9` (CentOS Stream 9) | 20250407 | Works |
+| `lx` | `centos-stream-9` | 20250120 | Works |
+| `bhyve` | `ubuntu-24.04` | 20260430 | Works |
+| `bhyve` | `debian-13` (uefi) | 20260414 | Works |
+| `bhyve` | `debian-13.3-nocloud` | 20260501 | Works |
+| `bhyve` | `alpine-3.23-nocloud` | 20260501 | Works |
+| `bhyve` | `talos-1.12-nocloud` | 20260430 | Boots; Talos API answers on port 50000 (no SSH by design) |
+| `bhyve` | `debian-13` | 20260430 | Guest hangs: one vCPU busy, no console output. Use the 20260414 image. |
+| `bhyve` | `rocky-10`, `almalinux-10`, `oraclelinux-10` | 20260430 | Not bootable on that CPU (see below) |
 
-The bhyve guests were tested on a SmartOS node that is itself a VM, where none of those checked could boot (see below). Their guest-side behaviour on bare metal has not been tested here.
+Provider-side, every image above behaved: no diff after apply or import, and the NoCloud disk and image-chosen `uefi` bootrom were handled.
+
+### CPU requirements of the guest
+
+bhyve passes the host CPU's features through to the guest, so a guest built for a newer CPU than the host's dies at boot: the VM goes to `stopped` almost at once. Enterprise Linux 10 (Rocky, AlmaLinux, Oracle Linux and RHEL 10) requires x86-64-v3, which includes AVX2, so it needs Haswell (2013) or later from Intel, or Excavator or later from AMD. Check the host with `isainfo -x | grep avx2`.
 
 ## Nested virtualization
 
@@ -78,7 +81,7 @@ When SmartOS runs under another hypervisor (QEMU/KVM, VMware, VirtualBox, Hyper-
 - Every image that requires the `uefi` bootrom stopped in firmware: bhyve logged `Failed to emulate instruction sequence` and the VM went to `stopped`. This hit the NoCloud images (Alpine, Talos, Debian 13.3) and the non-NoCloud `debian-13` 20260414 alike, so the cause is UEFI, not NoCloud.
 - Only Debian 12 booted.
 
-A hung VM stays `running` but never answers, and `remote-exec` provisioners time out. This is not caused by the provider or vmadm: a VM created with plain `vmadm` hangs the same way. Bare-metal SmartOS is not affected. Zones (`joyent`, `joyent-minimal`, `lx`) are not affected either.
+A hung VM stays `running` but never answers, and `remote-exec` provisioners time out. This is not caused by the provider or vmadm: a VM created with plain `vmadm` hangs the same way. Bare-metal SmartOS is not affected: on bare metal, Ubuntu 24.04 and the uefi Debian 13 and NoCloud images boot normally (see Tested images). Zones (`joyent`, `joyent-minimal`, `lx`) are not affected either.
 
 The provider warns at plan time when it is about to create a `bhyve` or `kvm` VM on a node whose SMBIOS identifies a hypervisor.
 

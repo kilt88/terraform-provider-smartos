@@ -33,7 +33,9 @@ import (
 //	SMARTOS_ACC_NETWORK           subnet for test NICs (default 10.0.2.0/24)
 //	SMARTOS_ACC_GATEWAY           its gateway (default 10.0.2.2)
 //	SMARTOS_ACC_FIRST_IP          first address tests may use (default .200 of the subnet)
+//	SMARTOS_ACC_LAST_IP           last address tests may use (default: end of the subnet)
 //	SMARTOS_ACC_NIC_TAG           NIC tag of that network (default admin)
+//	SMARTOS_ACC_VLAN_ID           VLAN ID of that network (default none)
 //	SMARTOS_ACC_SKIP_HVM          set to skip bhyve (no nested virtualization)
 //
 // Images default to ones on images.smartos.org; override with
@@ -128,16 +130,30 @@ func accIP(t *testing.T) string {
 	if !prefix.Contains(ip) {
 		t.Fatalf("ran out of test addresses in %s", prefix)
 	}
+	if s := os.Getenv("SMARTOS_ACC_LAST_IP"); s != "" {
+		last, err := netip.ParseAddr(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ip.Compare(last) > 0 {
+			t.Fatalf("ran out of test addresses: %s is past SMARTOS_ACC_LAST_IP %s", ip, last)
+		}
+	}
 	return fmt.Sprintf("%s/%d", ip, prefix.Bits())
 }
 
+// accNIC is net0 on the test network. SMARTOS_ACC_VLAN_ID puts it on a VLAN.
 func accNIC(ip string) string {
+	vlan := ""
+	if v := os.Getenv("SMARTOS_ACC_VLAN_ID"); v != "" {
+		vlan = "\n    vlan_id   = " + v
+	}
 	return fmt.Sprintf(`{
     interface = "net0"
-    nic_tag   = %q
+    nic_tag   = %q%s
     ips       = [%q]
     gateways  = [%q]
-  }`, accEnv("SMARTOS_ACC_NIC_TAG", "admin"), ip, accEnv("SMARTOS_ACC_GATEWAY", "10.0.2.2"))
+  }`, accEnv("SMARTOS_ACC_NIC_TAG", "admin"), vlan, ip, accEnv("SMARTOS_ACC_GATEWAY", "10.0.2.2"))
 }
 
 func accVMID(s *terraform.State, name string) (string, error) {

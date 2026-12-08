@@ -111,8 +111,11 @@ make testacc             # under OpenTofu; make testacc-terraform for Terraform
 ```
 
 They need a test network with free addresses (`SMARTOS_ACC_NETWORK`,
-`SMARTOS_ACC_GATEWAY`, `SMARTOS_ACC_FIRST_IP`) and, for bhyve, hardware
-virtualization. Every setting is listed in `internal/provider/acc_test.go`.
+`SMARTOS_ACC_GATEWAY`, `SMARTOS_ACC_FIRST_IP`, `SMARTOS_ACC_LAST_IP`, and
+`SMARTOS_ACC_NIC_TAG` and `SMARTOS_ACC_VLAN_ID` if it is not untagged on
+admin) and, for bhyve, hardware virtualization. The tests only change VMs they
+create themselves (aliased `tf-acc-*`), so a node running other VMs can be
+used. Every setting is listed in `internal/provider/acc_test.go`.
 A SmartOS VM under QEMU/KVM works as the node. Its HVMs then run nested,
 so the VMs the bhyve tests create may never finish booting (see above). The
 tests still pass, because they only check what vmadm reports and never log
