@@ -2,7 +2,7 @@
 TOFU      ?= $(shell command -v tofu)
 TERRAFORM ?= $(shell command -v terraform)
 
-.PHONY: build test test-unit test-tofu test-terraform lint docs fmt validate-examples
+.PHONY: build test test-unit test-tofu test-terraform testacc testacc-terraform lint docs fmt
 
 build:
 	go build -o terraform-provider-smartos
@@ -22,6 +22,16 @@ test-tofu:
 test-terraform:
 	TF_ACC_TERRAFORM_PATH=$(TERRAFORM) TF_ACC_PROVIDER_HOST=registry.terraform.io \
 		go test -count=1 ./internal/provider/...
+
+## testacc: acceptance tests against a real SmartOS node (creates VMs).
+## Needs SMARTOS_ACC_HOST and friends: see internal/provider/acc_test.go.
+testacc:
+	TF_ACC=1 TF_ACC_TERRAFORM_PATH=$(TOFU) TF_ACC_PROVIDER_HOST=registry.opentofu.org \
+		go test -count=1 -v -timeout 60m -run '^TestAcc' ./internal/provider/...
+
+testacc-terraform:
+	TF_ACC=1 TF_ACC_TERRAFORM_PATH=$(TERRAFORM) TF_ACC_PROVIDER_HOST=registry.terraform.io \
+		go test -count=1 -v -timeout 60m -run '^TestAcc' ./internal/provider/...
 
 lint:
 	go vet ./...

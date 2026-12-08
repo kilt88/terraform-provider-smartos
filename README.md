@@ -84,7 +84,22 @@ make docs        # regenerate docs/ from the schema OpenTofu reports
 
 The provider tests run real `tofu`/`terraform` plans and applies against an
 in-memory SmartOS (`internal/smartos/smartostest`), so they need no SmartOS
-host. Tests against a real node are still to come.
+host.
+
+Acceptance tests create real zones, lx zones and bhyve VMs on a SmartOS node
+and check create, update, import, drift and destroy:
+
+```sh
+export SMARTOS_ACC_HOST=127.0.0.1:2222
+export SMARTOS_ACC_PRIVATE_KEY_FILE=~/.ssh/smartos_test
+export SMARTOS_ACC_KNOWN_HOSTS_FILE=~/.ssh/known_hosts
+make testacc             # under OpenTofu; make testacc-terraform for Terraform
+```
+
+They need a test network with free addresses (`SMARTOS_ACC_NETWORK`,
+`SMARTOS_ACC_GATEWAY`, `SMARTOS_ACC_FIRST_IP`) and, for bhyve, hardware
+virtualization. Every setting is listed in `internal/provider/acc_test.go`.
+A SmartOS VM under QEMU/KVM works as the node.
 
 To try a local build, point the CLI at it with `dev_overrides` in
 `~/.tofurc` (or `~/.terraformrc`):
