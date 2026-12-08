@@ -24,6 +24,8 @@ type Node struct {
 	VMs       map[string]map[string]any
 	Installed map[string]Image
 	Available map[string]Image
+	// Sysinfo is what sysinfo(8) prints. New nodes look like bare metal.
+	Sysinfo map[string]any
 }
 
 // Runner implements smartos.Runner against in-memory nodes.
@@ -41,7 +43,8 @@ type Runner struct {
 func New(nodes ...string) *Runner {
 	r := &Runner{Nodes: map[string]*Node{}, Fail: map[string]string{}, Reboots: map[string]int{}}
 	for _, n := range nodes {
-		r.Nodes[n] = &Node{VMs: map[string]map[string]any{}, Installed: map[string]Image{}, Available: map[string]Image{}}
+		r.Nodes[n] = &Node{VMs: map[string]map[string]any{}, Installed: map[string]Image{}, Available: map[string]Image{},
+			Sysinfo: map[string]any{"Manufacturer": "Supermicro", "Product": "Super Server"}}
 	}
 	return r
 }
@@ -109,6 +112,10 @@ func (r *Runner) Run(_ context.Context, nodeName, cmd string, stdin []byte) ([]b
 		return nil, nil, fmt.Errorf("fake: unknown node %q", nodeName)
 	}
 	args := splitArgs(cmd)
+	if len(args) == 1 && args[0] == "sysinfo" {
+		out, _ := json.Marshal(node.Sysinfo)
+		return out, nil, nil
+	}
 	if len(args) < 2 {
 		return fail(cmd, "fake: unsupported command")
 	}
@@ -163,6 +170,16 @@ func (r *Runner) Run(_ context.Context, nodeName, cmd string, stdin []byte) ([]b
 			return out, nil, nil
 		}
 		return fail(cmd, "imgadm get: error: image "+args[2]+" was not found")
+	case "imgadm show":
+		img, ok := node.Installed[args[2]]
+		if !ok {
+			img, ok = node.Available[args[2]]
+		}
+		if !ok {
+			return fail(cmd, "imgadm show: error (ImageNotFound): image \""+args[2]+"\" was not found")
+		}
+		out, _ := json.Marshal(map[string]any{"uuid": img.UUID, "name": img.Name, "version": img.Version})
+		return out, nil, nil
 	case "imgadm import":
 		id := args[len(args)-1]
 		img, ok := node.Available[id]
