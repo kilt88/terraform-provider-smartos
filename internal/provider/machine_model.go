@@ -289,13 +289,12 @@ func (p *machineModel) merge(ctx context.Context, mode mergeMode, node string, m
 	p.RAM = pick(mode, p.RAM, int64Value(m.RAM))
 	p.VCPUs = pick(mode, p.VCPUs, int64Value(m.VCPUs))
 	p.BhyveExtraOpts = pick(mode, p.BhyveExtraOpts, strValue(m.BhyveExtraOpts))
-	// bios is the default bootrom, which vmadm reports once it has been set:
-	// it matches a configuration that leaves bootrom out.
-	bootrom := strValue(m.Bootrom)
-	if p.Bootrom.IsNull() && bootrom.ValueString() == smartos.DefaultBoot {
-		bootrom = types.StringNull()
+	// A bootrom left out of the configuration is vmadm's to choose: bios by
+	// default, which vmadm reports once it has been set, or the bootrom the
+	// image requires (uefi for NoCloud images). Report it only when managed.
+	if !p.Bootrom.IsNull() {
+		p.Bootrom = pick(mode, p.Bootrom, strValue(m.Bootrom))
 	}
-	p.Bootrom = pick(mode, p.Bootrom, bootrom)
 	p.FlexibleDiskSize = pick(mode, p.FlexibleDiskSize, int64Value(m.FlexibleDiskSize))
 	p.VNCPassword = pick(mode, p.VNCPassword, strValue(m.VNCPassword))
 	p.VNCPort = pick(mode, p.VNCPort, int64Value(m.VNCPort))

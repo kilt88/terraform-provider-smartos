@@ -12,7 +12,7 @@ import (
 	"github.com/kilt88/terraform-provider-smartos/internal/smartos/smartostest"
 )
 
-func TestWarnNestedUbuntu(t *testing.T) {
+func TestWarnNestedHVM(t *testing.T) {
 	ctx := context.Background()
 	const debianImage = "0af17cba-b834-4c42-bc8a-35d0b53392cc"
 	machine := func(brand string, images ...string) machineModel {
@@ -42,10 +42,11 @@ func TestWarnNestedUbuntu(t *testing.T) {
 	}{
 		{"ubuntu bhyve on a nested node", true, machine("bhyve", hvmImage), true},
 		{"ubuntu bhyve on bare metal", false, machine("bhyve", hvmImage), false},
-		{"debian bhyve on a nested node", true, machine("bhyve", debianImage), false},
+		{"debian bhyve on a nested node", true, machine("bhyve", debianImage), true},
 		{"zone on a nested node", true, machine("joyent"), false},
-		{"bhyve without an image", true, machine("bhyve"), false},
-		{"image unknown to the node", true, machine("bhyve", "00000000-0000-0000-0000-000000000000"), false},
+		{"lx zone on a nested node", true, machine("lx"), false},
+		{"bhyve without an image", true, machine("bhyve"), true},
+		{"image unknown to the node", true, machine("bhyve", "00000000-0000-0000-0000-000000000000"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newFake()
@@ -55,7 +56,7 @@ func TestWarnNestedUbuntu(t *testing.T) {
 			}
 			r := &machineResource{client: &smartos.Client{Runner: fake}}
 			var diags diag.Diagnostics
-			r.warnNestedUbuntu(ctx, tc.plan, &diags)
+			r.warnNestedHVM(ctx, tc.plan, &diags)
 			if diags.HasError() {
 				t.Fatalf("errors: %v", diags)
 			}
@@ -65,6 +66,9 @@ func TestWarnNestedUbuntu(t *testing.T) {
 			}
 			if got && !strings.Contains(diags[0].Detail(), "QEMU/KVM") {
 				t.Errorf("warning does not name the hypervisor: %s", diags[0].Detail())
+			}
+			if got && tc.name == "ubuntu bhyve on a nested node" && !strings.Contains(diags[0].Detail(), "This ubuntu-24.04 guest") {
+				t.Errorf("warning does not name the image: %s", diags[0].Detail())
 			}
 		})
 	}

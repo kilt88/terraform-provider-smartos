@@ -21,6 +21,7 @@ type Machine struct {
 	Disks             []Disk            `json:"disks,omitempty"`
 	FlexibleDiskSize  *int64            `json:"flexible_disk_size,omitempty"`
 	ImageUUID         *string           `json:"image_uuid,omitempty"`
+	InternalMetadata  map[string]any    `json:"internal_metadata,omitempty"`
 	KernelVersion     *string           `json:"kernel_version,omitempty"`
 	MaintainResolvers *bool             `json:"maintain_resolvers,omitempty"`
 	MaxPhysicalMemory *int64            `json:"max_physical_memory,omitempty"`
@@ -106,7 +107,30 @@ type Disk struct {
 	ImageSize   *int64  `json:"image_size,omitempty"`
 	ImageUUID   *string `json:"image_uuid,omitempty"`
 	Model       *string `json:"model,omitempty"`
-	Size        *int64  `json:"size,omitempty"`
+	// Path is the disk's zvol device, as vmadm reports it. Never sent.
+	Path string `json:"path,omitempty"`
+	Size *int64 `json:"size,omitempty"`
+}
+
+// NoCloudPathKey is the internal_metadata key under which vmadm records the
+// CIDATA disk it adds to VMs from images tagged for cloud-init's NoCloud
+// datasource.
+const NoCloudPathKey = "cloudinit_nocloud_path"
+
+// withoutNoCloudDisk drops the CIDATA disk vmadm adds for NoCloud images, so
+// that callers see only the disks they asked for.
+func (m *Machine) withoutNoCloudDisk() {
+	path, _ := m.InternalMetadata[NoCloudPathKey].(string)
+	if path == "" {
+		return
+	}
+	disks := m.Disks[:0]
+	for _, d := range m.Disks {
+		if d.Path != path {
+			disks = append(disks, d)
+		}
+	}
+	m.Disks = disks
 }
 
 // TerraformMetadataPrefix marks customer_metadata keys that a guest (or a

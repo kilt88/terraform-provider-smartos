@@ -88,12 +88,31 @@ func (c *Client) CreateMachine(ctx context.Context, node string, m Machine) (str
 		}
 	}
 
-	// vmadm requires a model on every NIC of an HVM; default it as Triton does.
+	// vmadm requires a model on every disk and NIC of an HVM. Default them
+	// as Triton does: to the boot image's disk_driver and nic_driver, or
+	// to virtio.
 	if m.Brand == "bhyve" || m.Brand == "kvm" {
+		diskModel, nicModel := "virtio", "virtio"
+		if img := bootImage(m.Disks); img != "" {
+			man, err := c.installedManifest(ctx, node, img)
+			if err != nil {
+				return "", err
+			}
+			if man.DiskDriver != "" {
+				diskModel = man.DiskDriver
+			}
+			if man.NICDriver != "" {
+				nicModel = man.NICDriver
+			}
+		}
+		for i := range m.Disks {
+			if m.Disks[i].Model == nil || *m.Disks[i].Model == "" {
+				m.Disks[i].Model = &diskModel
+			}
+		}
 		for i := range m.NICs {
 			if m.NICs[i].Model == nil || *m.NICs[i].Model == "" {
-				virtio := "virtio"
-				m.NICs[i].Model = &virtio
+				m.NICs[i].Model = &nicModel
 			}
 		}
 	}
@@ -153,7 +172,26 @@ func (c *Client) GetMachine(ctx context.Context, node, id string) (*Machine, err
 	if err := json.Unmarshal(out, &m); err != nil {
 		return nil, fmt.Errorf("parsing vmadm get output: %w", err)
 	}
+	m.withoutNoCloudDisk()
 	return &m, nil
+}
+
+// bootImage returns the image on the boot disk, or on the first disk with
+// an image when none is marked boot.
+func bootImage(disks []Disk) string {
+	image := ""
+	for _, d := range disks {
+		if d.ImageUUID == nil || *d.ImageUUID == "" {
+			continue
+		}
+		if d.Boot != nil && *d.Boot {
+			return *d.ImageUUID
+		}
+		if image == "" {
+			image = *d.ImageUUID
+		}
+	}
+	return image
 }
 
 // UpdateMachine applies u to the VM. An empty update does nothing.
@@ -220,21 +258,35 @@ func (c *Client) EnsureImage(ctx context.Context, node, id string) error {
 	return nil
 }
 
-// imageKernelVersion returns the kernel_version tag of an installed image.
-func (c *Client) imageKernelVersion(ctx context.Context, node, id string) (string, error) {
+// manifest is the part of an image manifest the provider uses.
+type manifest struct {
+	Tags       map[string]any `json:"tags"`
+	DiskDriver string         `json:"disk_driver"`
+	NICDriver  string         `json:"nic_driver"`
+}
+
+// installedManifest returns the manifest of an image installed on the node.
+func (c *Client) installedManifest(ctx context.Context, node, id string) (*manifest, error) {
 	out, err := c.run(ctx, node, "imgadm get "+id, nil)
 	if err != nil {
-		return "", fmt.Errorf("imgadm get: %w", err)
+		return nil, fmt.Errorf("imgadm get: %w", err)
 	}
 	var img struct {
-		Manifest struct {
-			Tags map[string]any `json:"tags"`
-		} `json:"manifest"`
+		Manifest manifest `json:"manifest"`
 	}
 	if err := json.Unmarshal(out, &img); err != nil {
-		return "", fmt.Errorf("parsing imgadm get output: %w", err)
+		return nil, fmt.Errorf("parsing imgadm get output: %w", err)
 	}
-	kv, _ := img.Manifest.Tags["kernel_version"].(string)
+	return &img.Manifest, nil
+}
+
+// imageKernelVersion returns the kernel_version tag of an installed image.
+func (c *Client) imageKernelVersion(ctx context.Context, node, id string) (string, error) {
+	man, err := c.installedManifest(ctx, node, id)
+	if err != nil {
+		return "", err
+	}
+	kv, _ := man.Tags["kernel_version"].(string)
 	if kv == "" {
 		return "", fmt.Errorf("image %s has no kernel_version tag: set kernel_version for this lx zone", id)
 	}

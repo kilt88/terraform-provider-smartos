@@ -94,15 +94,71 @@ resource "smartos_machine" "ubuntu" {
 }
 ```
 
+## NoCloud images
+
+Some HVM images, such as `alpine-3.23-nocloud`, `debian-13.3-nocloud` and `talos-1.12-nocloud`, are built for cloud-init's NoCloud datasource and carry the tag `org.smartos:cloudinit_datasource = nocloud`. For these, vmadm:
+
+- adds a small CIDATA disk holding the cloud-init `meta-data`, `network-config` and `user-data`, and raises `quota` to make room. The provider leaves this disk out of `disks`, so it never shows up as a change;
+- sets the bootrom the image requires (`uefi`) when `bootrom` is not set;
+- takes the user data from `customer_metadata["cloud-init:user-data"]`, and the network configuration from `nics` (or `customer_metadata["cloud-init:network-config"]`).
+
+The meta-data vmadm writes holds no SSH keys, and these images do not run `root_authorized_keys` or `user-script`. Put keys and first-boot commands in a cloud-config:
+
+```terraform
+resource "smartos_machine" "alpine" {
+  node_name = "gz1"
+  alias     = "alpine"
+  brand     = "bhyve"
+  ram       = 1024
+  disks     = [{ boot = true, image_uuid = data.smartos_image.alpine.id }]
+  nics      = [{ interface = "net0", nic_tag = "external", ips = ["dhcp"] }]
+
+  customer_metadata = {
+    "cloud-init:user-data" = <<-EOT
+      #cloud-config
+      ssh_authorized_keys:
+        - ${var.ssh_public_key}
+    EOT
+  }
+}
+```
+
+## Tested images
+
+The newest image of each of these was created, checked for a clean plan, imported and destroyed with this provider. LX zones were also logged into with `remote-exec` to check the SSH key, `user-script` and network.
+
+| Brand | Image | Version | Result |
+|---|---|---|---|
+| `lx` | `void` | 20250407 | Boots, key, user-script and network work |
+| `lx` | `alpine-3.21.3` | 20250407 | Boots, key, user-script and network work |
+| `lx` | `rocky-9.5` | 20250407 | Boots, key, user-script and network work |
+| `lx` | `almalinux-9.5` | 20250407 | Boots, key, user-script and network work |
+| `lx` | `centos-9` (CentOS Stream 9) | 20250407 | Boots, key, user-script and network work |
+| `lx` | `centos-stream-9` | 20250120 | Boots, key, user-script and network work |
+| `bhyve` | `debian-13` | 20260430 | Provider checks pass; guest not booted (nested test node) |
+| `bhyve` | `rocky-10` | 20260430 | Provider checks pass; guest not booted (nested test node) |
+| `bhyve` | `almalinux-10` | 20260430 | Provider checks pass; guest boot not checked |
+| `bhyve` | `oraclelinux-10` | 20260430 | Provider checks pass; guest not booted (nested test node) |
+| `bhyve` | `alpine-3.23-nocloud` | 20260501 | Provider checks pass, NoCloud disk and uefi handled; guest not booted (nested test node) |
+| `bhyve` | `talos-1.12-nocloud` | 20260430 | Provider checks pass, NoCloud disk and uefi handled; guest not booted (nested test node) |
+| `bhyve` | `debian-13.3-nocloud` | 20260501 | Provider checks pass, NoCloud disk and uefi handled; guest not booted (nested test node) |
+| `bhyve` | `debian-13` (requires uefi, not NoCloud) | 20260414 | Provider checks pass, uefi handled; guest not booted (nested test node) |
+
+The bhyve guests were tested on a SmartOS node that is itself a VM, where none of those checked could boot (see below). Their guest-side behaviour on bare metal has not been tested here.
+
 ## Nested virtualization
 
-~> **Ubuntu HVMs usually hang on a SmartOS node that is itself a virtual machine.**
+~> **HVMs usually fail to boot on a SmartOS node that is itself a virtual machine.**
 
-When SmartOS runs under another hypervisor (QEMU/KVM, VMware, VirtualBox, Hyper-V, Xen and so on), every `bhyve` or `kvm` VM it starts runs nested. Ubuntu 24.04 HVMs then usually hang early in boot, before the network comes up: the VM stays `running` but never answers, and `remote-exec` provisioners time out. This happens with any number of NICs. The cause appears to be Ubuntu's newer kernel (6.17 HWE) rather than the provider or vmadm: Debian 12's 6.1 kernel boots normally on the same nested node.
+When SmartOS runs under another hypervisor (QEMU/KVM, VMware, VirtualBox, Hyper-V, Xen and so on), every `bhyve` or `kvm` VM it starts runs nested. On a nested test node (SmartOS under QEMU/KVM on AMD):
 
-Bare-metal SmartOS is not affected. Zones (`joyent`, `joyent-minimal`, `lx`) are not affected either, including `lx` zones from Ubuntu images. Debian 12 HVMs boot normally when nested.
+- Ubuntu 24.04, Debian 13, Rocky Linux 10 and Oracle Linux 10 hung early in boot, before the network came up.
+- Every image that requires the `uefi` bootrom stopped in firmware: bhyve logged `Failed to emulate instruction sequence` and the VM went to `stopped`. This hit the NoCloud images (Alpine, Talos, Debian 13.3) and the non-NoCloud `debian-13` 20260414 alike, so the cause is UEFI, not NoCloud.
+- Only Debian 12 booted.
 
-The provider warns at plan time when it is about to create a VM from an `ubuntu*` image on a node whose SMBIOS identifies a hypervisor. To test HVMs on a nested node, use Debian or another distribution, or test Ubuntu on bare metal.
+A hung VM stays `running` but never answers, and `remote-exec` provisioners time out. This is not caused by the provider or vmadm: a VM created with plain `vmadm` hangs the same way. Bare-metal SmartOS is not affected. Zones (`joyent`, `joyent-minimal`, `lx`) are not affected either.
+
+The provider warns at plan time when it is about to create a `bhyve` or `kvm` VM on a node whose SMBIOS identifies a hypervisor.
 
 <!-- schema generated by tfplugindocs -->
 ## Schema
@@ -117,9 +173,9 @@ The provider warns at plan time when it is about to create a VM from an `ubuntu*
 
 - `autoboot` (Boolean) Whether the VM boots with the node.
 - `bhyve_extra_opts` (String) Extra arguments appended to the bhyve command line (bhyve only; meant for debugging). Changing it reboots a running VM.
-- `bootrom` (String) Bootrom of a bhyve VM: bios (the default) or uefi. After creation it may also be a path inside the zone root. Changing it reboots a running VM.
+- `bootrom` (String) Bootrom of a bhyve VM: bios or uefi. After creation it may also be a path inside the zone root. Left unset, vmadm chooses: the bootrom the image requires (uefi for NoCloud images), or bios; it is then not tracked. Changing it reboots a running VM.
 - `cpu_cap` (Number) CPU cap, in percent of one CPU.
-- `customer_metadata` (Map of String) Metadata readable in the VM with mdata-get. Keys starting with "terraform:" are reserved for the metadata attribute.
+- `customer_metadata` (Map of String) Metadata readable in the VM with mdata-get. Keys starting with "terraform:" are reserved for the metadata attribute. Images for cloud-init's NoCloud datasource ignore root_authorized_keys and user-script: give them a cloud-config in "cloud-init:user-data" instead.
 - `disks` (Attributes List) Disks of an HVM. Changing them replaces the VM. (see [below for nested schema](#nestedatt--disks))
 - `flexible_disk_size` (Number) Upper bound in MiB for the space a bhyve VM's disks and their snapshots may use; at least the sum of the disk sizes. Snapshots need it. Changes apply live.
 - `image_uuid` (String) Image of a zone (joyent, joyent-minimal, lx). HVMs take their image on a disk. Imported if not installed.
@@ -151,7 +207,7 @@ Optional:
 - `compression` (String) ZFS compression, e.g. lz4 or off.
 - `image_size` (Number) Size of the image in MiB.
 - `image_uuid` (String) Image to clone the disk from. Imported if not installed.
-- `model` (String) virtio, ide or scsi.
+- `model` (String) virtio, ide or scsi. Defaults to the image's disk_driver, or virtio.
 - `size` (Number) Size in MiB.
 
 
@@ -170,7 +226,7 @@ Optional:
 - `allow_mac_spoofing` (Boolean) Allow sending from other MAC addresses.
 - `allow_restricted_traffic` (Boolean) Allow non-IP and non-ARP traffic.
 - `gateways` (List of String) Default gateways.
-- `model` (String) NIC model of an HVM. Defaults to virtio.
+- `model` (String) NIC model of an HVM. Defaults to the boot image's nic_driver, or virtio.
 - `primary` (Boolean) Whether this NIC holds the default route.
 - `vlan_id` (Number) VLAN ID.
 - `vrrp_primary_ip` (String) Source address for VRRP advertisements.

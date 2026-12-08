@@ -37,7 +37,8 @@ import (
 //	SMARTOS_ACC_SKIP_HVM          set to skip bhyve (no nested virtualization)
 //
 // Images default to ones on images.smartos.org; override with
-// SMARTOS_ACC_ZONE_IMAGE, SMARTOS_ACC_LX_IMAGE and SMARTOS_ACC_HVM_IMAGE.
+// SMARTOS_ACC_ZONE_IMAGE, SMARTOS_ACC_LX_IMAGE, SMARTOS_ACC_HVM_IMAGE and
+// SMARTOS_ACC_NOCLOUD_IMAGE.
 const accNode = "acc"
 
 func accEnv(name, def string) string {
@@ -472,3 +473,61 @@ func TestAccMachineBhyve(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// A NoCloud image: vmadm sets its uefi bootrom and adds a CIDATA disk, and
+// neither may show up as drift, after create or after import.
+func TestAccMachineNoCloud(t *testing.T) {
+	accPreCheck(t)
+	if os.Getenv("SMARTOS_ACC_SKIP_HVM") != "" {
+		t.Skip("SMARTOS_ACC_SKIP_HVM is set")
+	}
+	t.Parallel()
+	c := accClient(t)
+	alias := "tf-acc-" + acctest.RandString(6)
+	config := accProviderBlock() + fmt.Sprintf(`
+resource "smartos_machine" "nocloud" {
+  node_name = %q
+  alias     = %q
+  brand     = "bhyve"
+  ram       = 1024
+  disks     = [{ boot = true, image_uuid = %q }]
+  nics      = [%s]
+  customer_metadata = {
+    "cloud-init:user-data" = "#cloud-config\n{}\n"
+  }
+}
+`, accNode, alias, accEnv("SMARTOS_ACC_NOCLOUD_IMAGE", "95766d4b-a225-4755-b630-1eae6b34b447"), accNIC(accIP(t)))
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: accFactories(),
+		CheckDestroy:             accCheckDestroyed(t, c),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("smartos_machine.nocloud", tfjsonpath.New("disks"), knownvalue.ListSizeExact(1)),
+					statecheck.ExpectKnownValue("smartos_machine.nocloud", tfjsonpath.New("disks").AtSliceIndex(0).AtMapKey("model"), knownvalue.StringExact("virtio")),
+					statecheck.ExpectKnownValue("smartos_machine.nocloud", tfjsonpath.New("bootrom"), knownvalue.Null()),
+				},
+				Check: func(s *terraform.State) error {
+					id, err := accVMID(s, "smartos_machine.nocloud")
+					if err != nil {
+						return err
+					}
+					m, err := c.GetMachine(context.Background(), accNode, id)
+					if err != nil {
+						return err
+					}
+					if path, _ := m.InternalMetadata[smartos.NoCloudPathKey].(string); path == "" {
+						return fmt.Errorf("vmadm added no NoCloud disk")
+					}
+					if m.Bootrom == nil || *m.Bootrom != "uefi" {
+						return fmt.Errorf("bootrom %v, want uefi from the image", m.Bootrom)
+					}
+					return nil
+				},
+			},
+			{ResourceName: "smartos_machine.nocloud", ImportState: true, ImportStateVerify: true},
+		},
+	})
+}

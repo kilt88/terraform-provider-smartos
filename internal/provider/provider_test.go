@@ -388,9 +388,61 @@ func TestMachineBhyveUpdates(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
 				Check:            expect(2, nil), // stopped: no reboot
 			},
+			// An imported bootrom is left unmanaged until configured.
+			{ResourceName: "smartos_machine.vm", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"bootrom"}},
+		},
+	})
+}
+
+// A NoCloud image: vmadm picks its uefi bootrom and adds a CIDATA disk,
+// neither of which may show up as drift.
+func TestMachineNoCloud(t *testing.T) {
+	const noCloudImage = "95766d4b-a225-4755-b630-1eae6b34b447"
+	fake := newFake()
+	fake.AddAvailableImage("gz1", smartostest.Image{
+		UUID: noCloudImage, Name: "alpine-3.23-nocloud", Version: "20260501",
+		DiskDriver: "virtio", NICDriver: "virtio", Bootrom: "uefi", NoCloud: true,
+	})
+	config := providerBlock + fmt.Sprintf(`
+resource "smartos_machine" "vm" {
+  node_name = "gz1"
+  alias     = "nocloud"
+  brand     = "bhyve"
+  ram       = 1024
+  disks     = [{ boot = true, image_uuid = %q }]
+  nics      = [{ interface = "net0", nic_tag = "admin", ips = ["dhcp"] }]
+  customer_metadata = {
+    "cloud-init:user-data" = "#cloud-config\n{}\n"
+  }
+}
+`, noCloudImage)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories(fake),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue("smartos_machine.vm", tfjsonpath.New("disks"), knownvalue.ListSizeExact(1)),
+					statecheck.ExpectKnownValue("smartos_machine.vm", tfjsonpath.New("disks").AtSliceIndex(0).AtMapKey("model"), knownvalue.StringExact("virtio")),
+					statecheck.ExpectKnownValue("smartos_machine.vm", tfjsonpath.New("bootrom"), knownvalue.Null()),
+				},
+				Check: func(s *terraform.State) error {
+					vm := fake.VM("gz1", s.RootModule().Resources["smartos_machine.vm"].Primary.Attributes["uuid"])
+					if vm["bootrom"] != "uefi" || len(asList(vm["disks"])) != 2 {
+						return fmt.Errorf("vmadm should have set uefi and added a CIDATA disk: bootrom %v, disks %v", vm["bootrom"], vm["disks"])
+					}
+					return nil
+				},
+			},
+			{Config: config, ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}},
 			{ResourceName: "smartos_machine.vm", ImportState: true, ImportStateVerify: true},
 		},
 	})
+}
+
+func asList(v any) []any {
+	l, _ := v.([]any)
+	return l
 }
 
 // failingCreate lets vmadm create the VM, then reports failure, as when

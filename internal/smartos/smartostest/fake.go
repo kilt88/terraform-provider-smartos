@@ -17,6 +17,34 @@ type Image struct {
 	UUID, Name, Version string
 	// KernelVersion is the kernel_version tag of an lx image.
 	KernelVersion string
+	// DiskDriver and NICDriver are an HVM image's disk_driver and nic_driver.
+	DiskDriver, NICDriver string
+	// Bootrom is the image's requirements.bootrom.
+	Bootrom string
+	// NoCloud tags the image for cloud-init's NoCloud datasource, for which
+	// vmadm adds a CIDATA disk to the VM.
+	NoCloud bool
+}
+
+func (img Image) manifest() map[string]any {
+	tags := map[string]any{}
+	if img.KernelVersion != "" {
+		tags["kernel_version"] = img.KernelVersion
+	}
+	if img.NoCloud {
+		tags["org.smartos:cloudinit_datasource"] = "nocloud"
+	}
+	m := map[string]any{"uuid": img.UUID, "name": img.Name, "version": img.Version, "tags": tags}
+	if img.DiskDriver != "" {
+		m["disk_driver"] = img.DiskDriver
+	}
+	if img.NICDriver != "" {
+		m["nic_driver"] = img.NICDriver
+	}
+	if img.Bootrom != "" {
+		m["requirements"] = map[string]any{"bootrom": img.Bootrom}
+	}
+	return m
 }
 
 // Node is the state of one fake SmartOS node.
@@ -160,13 +188,7 @@ func (r *Runner) Run(_ context.Context, nodeName, cmd string, stdin []byte) ([]b
 		return nil, nil, nil
 	case "imgadm get":
 		if img, ok := node.Installed[args[2]]; ok {
-			tags := map[string]any{}
-			if img.KernelVersion != "" {
-				tags["kernel_version"] = img.KernelVersion
-			}
-			out, _ := json.Marshal(map[string]any{"manifest": map[string]any{
-				"uuid": img.UUID, "name": img.Name, "version": img.Version, "tags": tags,
-			}})
+			out, _ := json.Marshal(map[string]any{"manifest": img.manifest()})
 			return out, nil, nil
 		}
 		return fail(cmd, "imgadm get: error: image "+args[2]+" was not found")
@@ -178,7 +200,7 @@ func (r *Runner) Run(_ context.Context, nodeName, cmd string, stdin []byte) ([]b
 		if !ok {
 			return fail(cmd, "imgadm show: error (ImageNotFound): image \""+args[2]+"\" was not found")
 		}
-		out, _ := json.Marshal(map[string]any{"uuid": img.UUID, "name": img.Name, "version": img.Version})
+		out, _ := json.Marshal(img.manifest())
 		return out, nil, nil
 	case "imgadm import":
 		id := args[len(args)-1]
@@ -230,6 +252,12 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 				return fail(cmd, "missing .model option for NIC")
 			}
 		}
+		for _, d := range asList(vm["disks"]) {
+			if _, ok := d.(map[string]any)["model"]; !ok {
+				out, _ := json.Marshal(d)
+				return fail(cmd, "missing .model option for disk:\n"+string(out))
+			}
+		}
 	}
 	setDefault(vm, "autoboot", true)
 	setDefault(vm, "customer_metadata", map[string]any{})
@@ -265,17 +293,41 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 		}
 	}
 	disks, _ := vm["disks"].([]any)
-	for _, d := range disks {
+	var bootImage *Image
+	for i, d := range disks {
 		disk := d.(map[string]any)
 		setDefault(disk, "boot", false)
 		setDefault(disk, "compression", "off")
-		setDefault(disk, "model", "virtio")
+		disk["path"] = fmt.Sprintf("/dev/zvol/rdsk/zones/%s/disk%d", id, i)
 		if img, ok := disk["image_uuid"].(string); ok {
-			if _, installed := node.Installed[img]; !installed {
+			inst, installed := node.Installed[img]
+			if !installed {
 				return fail(cmd, "image "+img+" is not installed")
+			}
+			if bootImage == nil || disk["boot"] == true {
+				bootImage = &inst
 			}
 			setDefault(disk, "image_size", 10240.0)
 			setDefault(disk, "size", disk["image_size"])
+		}
+	}
+	// Like vmadm: the boot image's required bootrom applies when none is
+	// given, and a NoCloud image gets a CIDATA disk recorded in
+	// internal_metadata, with the quota raised to hold it.
+	if bootImage != nil {
+		if bootImage.Bootrom != "" {
+			setDefault(vm, "bootrom", bootImage.Bootrom)
+		}
+		if bootImage.NoCloud {
+			path := fmt.Sprintf("/dev/zvol/rdsk/zones/%s/disk%d", id, len(disks))
+			vm["disks"] = append(disks, map[string]any{
+				"path": path, "size": 16.0, "block_size": 512.0, "boot": false,
+				"model": "virtio", "media": "disk", "compression": "off",
+			})
+			vm["internal_metadata"] = map[string]any{smartos.NoCloudPathKey: path}
+			if q, _ := vm["quota"].(float64); q < 1 {
+				vm["quota"] = q + 1
+			}
 		}
 	}
 

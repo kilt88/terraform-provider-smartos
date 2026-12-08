@@ -142,7 +142,8 @@ func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Computed:    true,
 				Default:     mapdefault.StaticValue(types.MapValueMust(types.StringType, nil)),
 				Description: "Metadata readable in the VM with mdata-get. Keys starting with \"" + smartos.TerraformMetadataPrefix +
-					"\" are reserved for the metadata attribute.",
+					"\" are reserved for the metadata attribute. Images for cloud-init's NoCloud datasource ignore root_authorized_keys " +
+					"and user-script: give them a cloud-config in \"cloud-init:user-data\" instead.",
 			},
 			"metadata": schema.MapAttribute{
 				ElementType: types.StringType,
@@ -210,7 +211,8 @@ func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			},
 			"bootrom": schema.StringAttribute{
 				Optional: true,
-				Description: "Bootrom of a bhyve VM: bios (the default) or uefi. After creation it may also be a path inside the zone root. " +
+				Description: "Bootrom of a bhyve VM: bios or uefi. After creation it may also be a path inside the zone root. " +
+					"Left unset, vmadm chooses: the bootrom the image requires (uefi for NoCloud images), or bios; it is then not tracked. " +
 					"Changing it reboots a running VM.",
 			},
 			"flexible_disk_size": schema.Int64Attribute{
@@ -241,7 +243,7 @@ func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 						"compression": schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "ZFS compression, e.g. lz4 or off."},
 						"image_uuid":  schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "Image to clone the disk from. Imported if not installed."},
 						"image_size":  schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt64(), Description: "Size of the image in MiB."},
-						"model":       schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "virtio, ide or scsi."},
+						"model":       schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "virtio, ide or scsi. Defaults to the image's disk_driver, or virtio."},
 						"size":        schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt64(), Description: "Size in MiB."},
 					},
 				},
@@ -262,7 +264,7 @@ func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 							ElementType: types.StringType, Optional: true, Computed: true, PlanModifiers: keepList(),
 							Description: "Default gateways.",
 						},
-						"model":                    schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "NIC model of an HVM. Defaults to virtio."},
+						"model":                    schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: keepString(), Description: "NIC model of an HVM. Defaults to the boot image's nic_driver, or virtio."},
 						"primary":                  schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: keepBool(), Description: "Whether this NIC holds the default route."},
 						"mac":                      schema.StringAttribute{Computed: true, PlanModifiers: keepString(), Description: "MAC address."},
 						"vlan_id":                  schema.Int64Attribute{Optional: true, Computed: true, PlanModifiers: keepInt64(), Description: "VLAN ID."},
@@ -412,7 +414,7 @@ func (r *machineResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 		var plan machineModel
 		resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 		if !resp.Diagnostics.HasError() {
-			r.warnNestedUbuntu(ctx, plan, &resp.Diagnostics)
+			r.warnNestedHVM(ctx, plan, &resp.Diagnostics)
 		}
 		return
 	}
@@ -428,18 +430,16 @@ func (r *machineResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	}
 }
 
-// warnNestedUbuntu warns before creating an Ubuntu HVM on a node that is
-// itself a VM. Under nested virtualization Ubuntu 24.04's kernel (6.17 HWE)
-// hangs early in boot and never reaches the network, while Debian 12's 6.1
-// kernel boots normally on the same node. Checks that cannot run only log,
-// never fail.
-func (r *machineResource) warnNestedUbuntu(ctx context.Context, plan machineModel, diags *diag.Diagnostics) {
+// warnNestedHVM warns before creating an HVM on a node that is itself a VM.
+// Under nested virtualization most current guests fail to boot: kernels such
+// as those of Ubuntu 24.04, Debian 13, Rocky Linux 10 and Oracle Linux 10
+// hang before the network comes up, and images booting with uefi (all the
+// NoCloud ones, among others) stop in firmware that nested bhyve cannot
+// emulate.
+// Checks that cannot run only log, never fail.
+func (r *machineResource) warnNestedHVM(ctx context.Context, plan machineModel, diags *diag.Diagnostics) {
 	brand := plan.Brand.ValueString()
 	if r.client == nil || (brand != "bhyve" && brand != "kvm") || plan.NodeName.IsUnknown() {
-		return
-	}
-	image := bootImage(ctx, plan)
-	if image == "" {
 		return
 	}
 	node := plan.NodeName.ValueString()
@@ -452,20 +452,18 @@ func (r *machineResource) warnNestedUbuntu(ctx context.Context, plan machineMode
 	if hypervisor == "" {
 		return
 	}
-	name, err := r.client.ImageName(ctx, node, image)
-	if err != nil {
-		tflog.Debug(ctx, "skipping nested virtualization check", map[string]any{"image": image, "error": err.Error()})
-		return
+	guest := "This guest"
+	if image := bootImage(ctx, plan); image != "" {
+		if name, err := r.client.ImageName(ctx, node, image); err == nil && name != "" {
+			guest = "This " + name + " guest"
+		}
 	}
-	if !strings.HasPrefix(strings.ToLower(name), "ubuntu") {
-		return
-	}
-	diags.AddAttributeWarning(path.Root("disks"), "Ubuntu guest on a nested SmartOS node",
-		fmt.Sprintf("Node %q is itself a virtual machine (%s), so this %s VM runs nested. Ubuntu images (%s) "+
-			"usually hang early in boot there and never reach the network, so provisioners time out. This "+
-			"does not happen on bare-metal SmartOS. Use bare metal, or another distribution such as Debian, "+
-			"for nested testing.",
-			node, hypervisor, brand, name))
+	diags.AddAttributeWarning(path.Root("brand"), "HVM on a nested SmartOS node",
+		fmt.Sprintf("Node %q is itself a virtual machine (%s), so this %s VM runs nested. %s will probably not boot: "+
+			"most current images hang before the network comes up (Ubuntu 24.04, Debian 13, Rocky Linux and "+
+			"Oracle Linux 10) or, when they boot with uefi, stop in firmware (Alpine, Talos and other NoCloud images), and provisioners "+
+			"time out. Only Debian 12 has been seen to boot nested. Bare-metal SmartOS is not affected. Zones, "+
+			"including lx zones, are not affected either.", node, hypervisor, brand, guest))
 }
 
 // bootImage returns the image on the boot disk of a planned HVM (or on its
