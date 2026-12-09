@@ -234,9 +234,11 @@ func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Validators: []validator.String{stringvalidator.LengthBetween(1, 8)},
 			},
 			"disks": schema.ListNestedAttribute{
-				Optional:      true,
-				Description:   "Disks of an HVM. Changing them replaces the VM.",
-				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
+				Optional: true,
+				Description: "Disks of an HVM, matched by position: add and remove them at the end of the list. " +
+					"Changing them stops a running VM, changes the disks and starts it again, since vmadm changes disks only while the VM is stopped. " +
+					"Adding or growing a disk needs `flexible_disk_size` large enough for all of them. " +
+					"Shrinking a disk or changing its image replaces the VM; removing one destroys its data.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"boot":        schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: keepBool(), Description: "Boot from this disk."},
@@ -249,9 +251,9 @@ func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				},
 			},
 			"nics": schema.ListNestedAttribute{
-				Optional:      true,
-				Description:   "Network interfaces. Changing them replaces the VM.",
-				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
+				Optional: true,
+				Description: "Network interfaces, matched by `interface`. Adding, changing or removing one reboots a running VM, " +
+					"which picks up NIC changes only when it restarts (zones as well as HVMs).",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"interface": schema.StringAttribute{Required: true, Description: "Interface name, e.g. net0. In lx zones netN appears as ethN; either name may be used, and import records netN."},
@@ -375,21 +377,30 @@ func (r *machineResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
+	cur, err := r.client.GetMachine(ctx, node, id)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to read machine before update", err.Error())
+		return
+	}
 	u, diags := updateFor(ctx, plan, state)
+	nicUpdates(ctx, plan.NICs, state.NICs, cur.NICs, &u, &diags)
+	diskUpdates(ctx, plan.Disks, state.Disks, cur.Disks, &u, &diags)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.UpdateMachine(ctx, node, id, u); err != nil {
-		resp.Diagnostics.AddError("Unable to update machine", err.Error())
-		return
-	}
 
-	// HVMs only pick up some changes when they restart.
-	if u.NeedsReboot() && isHVM(plan.Brand.ValueString()) {
-		if _, err := r.client.RebootMachine(ctx, node, id); err != nil {
-			resp.Diagnostics.AddError("Machine updated but not rebooted",
-				fmt.Sprintf("The new configuration of VM %s is saved but takes effect only after a reboot, which failed: %s. Reboot it with `vmadm reboot %s`.", id, err, id))
+	// Some changes take effect only when the VM restarts; ApplyUpdate does
+	// that for a running VM.
+	if _, err := r.client.ApplyUpdate(ctx, node, cur, u); err != nil {
+		var restart *smartos.RestartError
+		if errors.As(err, &restart) {
+			resp.Diagnostics.AddError("Machine updated but not restarted",
+				fmt.Sprintf("The new configuration of VM %s is saved but takes effect only after it restarts, which failed: %s. "+
+					"Start or reboot it with `vmadm start %s` or `vmadm reboot %s`.", id, err, id, id))
+		} else {
+			resp.Diagnostics.AddError("Unable to update machine", err.Error())
+			return
 		}
 	}
 
@@ -405,7 +416,8 @@ func (r *machineResource) Update(ctx context.Context, req resource.UpdateRequest
 func isHVM(brand string) bool { return brand == "bhyve" || brand == "kvm" }
 
 // ModifyPlan marks max_physical_memory unknown when ram changes, since
-// vmadm derives one from the other (for HVMs, ram plus overhead).
+// vmadm derives one from the other (for HVMs, ram plus overhead), and plans
+// NIC and disk changes in place (see planNICs and planDisks).
 func (r *machineResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -428,6 +440,8 @@ func (r *machineResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if !plan.RAM.Equal(state.RAM) && config.MaxPhysicalMemory.IsNull() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("max_physical_memory"), types.Int64Unknown())...)
 	}
+	planNICs(ctx, config, state, resp)
+	planDisks(ctx, plan, state, resp)
 }
 
 // warnNestedHVM warns before creating an HVM on a node that is itself a VM.

@@ -94,6 +94,32 @@ resource "smartos_machine" "ubuntu" {
 }
 ```
 
+## Changing a VM
+
+Most changes are made in place with `vmadm update`. Some take effect only when the VM restarts, and the provider restarts it when it is running:
+
+| Change | How it is applied |
+|---|---|
+| `alias`, `autoboot`, `cpu_cap`, `customer_metadata`, `resolvers`, `quota`, `flexible_disk_size` | Live |
+| `ram` / `max_physical_memory` of a zone | Live |
+| `ram`, `vcpus`, `bootrom`, `bhyve_extra_opts`, `vnc_port`, `vnc_password` of an HVM | Saved, then the VM is rebooted |
+| `nics`: adding, changing or removing a NIC | Saved, then the VM is rebooted (zones too: they configure NICs at boot) |
+| `disks`: adding, growing, changing `model`, `compression` or `boot`, removing | The VM is stopped, the disks changed and the VM started again: vmadm changes disks only while a VM is stopped |
+| `brand`, `image_uuid`, `kernel_version`, a disk's `image_uuid`, shrinking a disk | The VM is replaced |
+
+NICs are matched by `interface`, so they can be added or removed anywhere in the list. Setting `primary` on one NIC takes the flag from the others. Disks are matched by position, so add and remove them at the end of the list; removing a disk destroys its data.
+
+Adding or growing a disk needs `flexible_disk_size`, in MiB, at least the total size of the VM's disks. Without it vmadm sizes the VM's dataset to fit only the disks it was created with, and the plan fails with an error saying so. `flexible_disk_size` can be set or raised on an existing VM.
+
+A stopped VM is changed without being started. If a restart fails, the apply fails with an error saying the change is saved and how to restart the VM. vmadm reboots a zone by running its reboot command, which some lx images (Void Linux) ignore; the provider then stops and starts the zone instead, which takes about a minute.
+
+What the guest makes of a change is up to the guest. On the bare-metal test node:
+
+- **Root disk growth:** Ubuntu 24.04, Debian 13, Debian 13.3 NoCloud and Alpine NoCloud grew their root partition and filesystem to fill a larger boot disk at the next boot. Other disks are not grown: run `growpart` and `resize2fs` or `xfs_growfs` in the guest.
+- **NIC changes on NoCloud images:** cloud-init applies the NoCloud network configuration only on first boot, so Debian 13.3 NoCloud and Alpine NoCloud did not configure NICs added later. Images using SmartOS metadata (Ubuntu 24.04, Debian 13) did.
+- **Talos** ignores the ACPI shutdown request, so vmadm halts it after its 180-second timeout and disk changes take about three minutes.
+- With two NICs on the same subnet, some guests (the Rocky, AlmaLinux, CentOS and Void lx zones, and the Debian 13 VMs once `primary` moved) sometimes did not answer SSH on their primary address. vmadm reported both NICs correctly; the guest side was not investigated.
+
 ## NoCloud images
 
 Some HVM images, such as `alpine-3.23-nocloud`, `debian-13.3-nocloud` and `talos-1.12-nocloud`, are built for cloud-init's NoCloud datasource and carry the tag `org.smartos:cloudinit_datasource = nocloud`. For these, vmadm:
@@ -179,13 +205,13 @@ The provider warns at plan time when it is about to create a `bhyve` or `kvm` VM
 - `bootrom` (String) Bootrom of a bhyve VM: bios or uefi. After creation it may also be a path inside the zone root. Left unset, vmadm chooses: the bootrom the image requires (uefi for NoCloud images), or bios; it is then not tracked. Changing it reboots a running VM.
 - `cpu_cap` (Number) CPU cap, in percent of one CPU.
 - `customer_metadata` (Map of String) Metadata readable in the VM with mdata-get. Keys starting with "terraform:" are reserved for the metadata attribute. Images for cloud-init's NoCloud datasource ignore root_authorized_keys and user-script: give them a cloud-config in "cloud-init:user-data" instead.
-- `disks` (Attributes List) Disks of an HVM. Changing them replaces the VM. (see [below for nested schema](#nestedatt--disks))
+- `disks` (Attributes List) Disks of an HVM, matched by position: add and remove them at the end of the list. Changing them stops a running VM, changes the disks and starts it again, since vmadm changes disks only while the VM is stopped. Adding or growing a disk needs `flexible_disk_size` large enough for all of them. Shrinking a disk or changing its image replaces the VM; removing one destroys its data. (see [below for nested schema](#nestedatt--disks))
 - `flexible_disk_size` (Number) Upper bound in MiB for the space a bhyve VM's disks and their snapshots may use; at least the sum of the disk sizes. Snapshots need it. Changes apply live.
 - `image_uuid` (String) Image of a zone (joyent, joyent-minimal, lx). HVMs take their image on a disk. Imported if not installed.
 - `kernel_version` (String) Linux kernel version an lx zone reports. Defaults to the image's kernel_version tag.
 - `maintain_resolvers` (Boolean) Whether vmadm keeps the zone's /etc/resolv.conf in step with resolvers.
 - `max_physical_memory` (Number) Memory limit in MiB.
-- `nics` (Attributes List) Network interfaces. Changing them replaces the VM. (see [below for nested schema](#nestedatt--nics))
+- `nics` (Attributes List) Network interfaces, matched by `interface`. Adding, changing or removing one reboots a running VM, which picks up NIC changes only when it restarts (zones as well as HVMs). (see [below for nested schema](#nestedatt--nics))
 - `quota` (Number) Quota on the zone's root dataset, in GiB.
 - `ram` (Number) Memory of an HVM in MiB. Changing it reboots a running VM. For zones it sets max_physical_memory.
 - `resolvers` (List of String) DNS resolvers.

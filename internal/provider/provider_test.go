@@ -167,16 +167,23 @@ func TestMachineZoneLifecycle(t *testing.T) {
 					})),
 				},
 			},
-			// Changing a NIC replaces the VM.
+			// Changing a NIC updates it in place and reboots the zone, which
+			// picks up NIC changes only when it restarts.
 			{
 				Config: zoneConfig("web-renamed", `role = "web"`, "10.0.0.6/24", 30),
 				ConfigPlanChecks: resource.ConfigPlanChecks{
-					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction("smartos_machine.web", plancheck.ResourceActionDestroyBeforeCreate)},
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction("smartos_machine.web", plancheck.ResourceActionUpdate)},
 				},
 				ConfigStateChecks: []statecheck.StateCheck{
+					sameUUID.AddStateValue("smartos_machine.web", tfjsonpath.New("uuid")),
 					statecheck.ExpectKnownValue("smartos_machine.web", tfjsonpath.New("primary_ip"), knownvalue.StringExact("10.0.0.6")),
 				},
-				Check: captureID,
+				Check: func(*terraform.State) error {
+					if n := fake.Reboots[vmID]; n != 1 {
+						return fmt.Errorf("zone rebooted %d times, want 1", n)
+					}
+					return nil
+				},
 			},
 			// A VM deleted outside Terraform is planned for re-creation.
 			{
@@ -410,6 +417,8 @@ resource "smartos_machine" "vm" {
   brand     = "bhyve"
   ram       = 1024
   disks     = [{ boot = true, image_uuid = %q }]
+
+  flexible_disk_size = 20480
   nics      = [{ interface = "net0", nic_tag = "admin", ips = ["dhcp"] }]
   customer_metadata = {
     "cloud-init:user-data" = "#cloud-config\n{}\n"
@@ -431,11 +440,15 @@ resource "smartos_machine" "vm" {
 					if vm["bootrom"] != "uefi" || len(asList(vm["disks"])) != 2 {
 						return fmt.Errorf("vmadm should have set uefi and added a CIDATA disk: bootrom %v, disks %v", vm["bootrom"], vm["disks"])
 					}
+					if vm["flexible_disk_size"] != 20496.0 {
+						return fmt.Errorf("vmadm should have added the CIDATA disk to flexible_disk_size: %v", vm["flexible_disk_size"])
+					}
 					return nil
 				},
 			},
 			{Config: config, ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}},
-			{ResourceName: "smartos_machine.vm", ImportState: true, ImportStateVerify: true},
+			// An import records what vmadm reports, CIDATA disk included.
+			{ResourceName: "smartos_machine.vm", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"flexible_disk_size"}},
 		},
 	})
 }

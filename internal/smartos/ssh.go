@@ -66,7 +66,26 @@ type SSHRunner struct {
 
 	mu    sync.Mutex
 	conns map[string]*ssh.Client
+	slots map[string]chan struct{}
 	agent net.Conn
+}
+
+// maxSessions caps the commands running at once on one node's connection.
+// sshd refuses sessions past its MaxSessions (10 by default), and Terraform
+// works on up to 10 resources in parallel, each of which may run commands.
+const maxSessions = 8
+
+// slot returns the node's semaphore of maxSessions session slots.
+func (r *SSHRunner) slot(node string) chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.slots == nil {
+		r.slots = map[string]chan struct{}{}
+	}
+	if r.slots[node] == nil {
+		r.slots[node] = make(chan struct{}, maxSessions)
+	}
+	return r.slots[node]
 }
 
 // NewSSHRunner validates cfg and prepares authentication. It does not
@@ -90,7 +109,7 @@ func NewSSHRunner(cfg SSHConfig) (*SSHRunner, error) {
 		}
 	}
 
-	r := &SSHRunner{cfg: cfg, conns: map[string]*ssh.Client{}}
+	r := &SSHRunner{cfg: cfg, conns: map[string]*ssh.Client{}, slots: map[string]chan struct{}{}}
 
 	if cfg.PrivateKey != "" {
 		signer, err := ssh.ParsePrivateKey([]byte(cfg.PrivateKey))
@@ -210,22 +229,44 @@ func (r *SSHRunner) drop(node string, c *ssh.Client) {
 	c.Close()
 }
 
-// Run implements Runner. A broken connection is reopened once.
+// Run implements Runner. At most maxSessions commands run at once per node.
+// A broken connection is reopened once; a session the server refuses on a
+// live connection (which other commands may be using) is retried after a
+// pause instead.
 func (r *SSHRunner) Run(ctx context.Context, node, command string, stdin []byte) ([]byte, []byte, error) {
+	slots := r.slot(node)
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	reopened := false
 	for attempt := 0; ; attempt++ {
 		c, err := r.client(ctx, node)
 		if err != nil {
 			return nil, nil, err
 		}
 		session, err := c.NewSession()
-		if err != nil {
+		if err == nil {
+			return runSession(ctx, session, command, stdin)
+		}
+		if _, _, kerr := c.SendRequest("keepalive@openssh.com", true, nil); kerr != nil {
+			// The connection is dead: reopen it, once.
 			r.drop(node, c)
-			if attempt == 0 {
+			if !reopened {
+				reopened = true
 				continue
 			}
-			return nil, nil, fmt.Errorf("opening SSH session on node %q: %w", node, err)
+		} else if attempt < 10 {
+			select {
+			case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
 		}
-		return runSession(ctx, session, command, stdin)
+		return nil, nil, fmt.Errorf("opening SSH session on node %q: %w", node, err)
 	}
 }
 

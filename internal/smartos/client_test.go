@@ -280,3 +280,24 @@ func TestHVMModelsAndNoCloudDisk(t *testing.T) {
 		t.Errorf("bootrom %v, want uefi from the image", m.Bootrom)
 	}
 }
+
+// TestRebootFallsBackToStopStart covers zones whose reboot command vmadm
+// cannot use (Void Linux): vmadm reboot times out with the zone never
+// restarted, so the client stops and starts it instead.
+func TestRebootFallsBackToStopStart(t *testing.T) {
+	ctx := context.Background()
+	c, fake := newClient()
+	id, err := c.CreateMachine(ctx, "gz1", smartos.Machine{Brand: "joyent", ImageUUID: ptr(imageUUID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake.Fail["vmadm reboot"] = "timed out waiting for zone to reboot"
+	rebooted, err := c.RebootMachine(ctx, "gz1", id)
+	if err != nil || !rebooted {
+		t.Fatalf("RebootMachine = %v, %v", rebooted, err)
+	}
+	if fake.Stops[id] != 1 || fake.VM("gz1", id)["state"] != "running" {
+		t.Errorf("not stopped and started: %d stops, state %v", fake.Stops[id], fake.VM("gz1", id)["state"])
+	}
+}
