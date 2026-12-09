@@ -53,16 +53,19 @@ Host keys are verified against `~/.ssh/known_hosts`. Add each node first:
 ssh-agent when `SSH_AUTH_SOCK` is set, and `private_key` or `password` when
 given. Every provider argument also has a `SMARTOS_*` environment variable.
 
-### Ubuntu HVMs on a nested SmartOS node
+### HVMs on a nested SmartOS node
 
 If the SmartOS node is itself a VM (under QEMU/KVM, VMware, VirtualBox,
-Hyper-V and so on), Ubuntu `bhyve` and `kvm` VMs usually hang early in boot,
-never reach the network, and make provisioners time out. This appears to come
-from Ubuntu's newer kernel, not the provider.
-Bare-metal nodes, zones (including Ubuntu `lx` zones) and Debian HVMs are not
-affected. The provider warns at plan time when it is about to create an
-Ubuntu HVM on a node whose SMBIOS names a hypervisor. See
-[Nested virtualization](docs/resources/machine.md#nested-virtualization).
+Hyper-V and so on), most current `bhyve` and `kvm` guests fail to boot:
+Ubuntu 24.04, Debian 13, Rocky Linux 10 and Oracle Linux 10 hang before the
+network comes up, and images that boot with UEFI (such as the NoCloud
+images for Alpine and Talos) stop in firmware.
+Provisioners then time out. Only Debian 12 has been seen to boot nested.
+Bare-metal nodes and zones (including `lx`) are not affected. The provider
+warns at plan time when it is about to create an HVM on a node whose SMBIOS
+names a hypervisor. See
+[Nested virtualization](docs/resources/machine.md#nested-virtualization) and
+[Tested images](docs/resources/machine.md#tested-images).
 
 See [docs/](docs/) for every argument and [examples/](examples/) for zone and
 bhyve configurations. Attribute names follow the PROPERTIES section of
@@ -108,12 +111,15 @@ make testacc             # under OpenTofu; make testacc-terraform for Terraform
 ```
 
 They need a test network with free addresses (`SMARTOS_ACC_NETWORK`,
-`SMARTOS_ACC_GATEWAY`, `SMARTOS_ACC_FIRST_IP`) and, for bhyve, hardware
-virtualization. Every setting is listed in `internal/provider/acc_test.go`.
+`SMARTOS_ACC_GATEWAY`, `SMARTOS_ACC_FIRST_IP`, `SMARTOS_ACC_LAST_IP`, and
+`SMARTOS_ACC_NIC_TAG` and `SMARTOS_ACC_VLAN_ID` if it is not untagged on
+admin) and, for bhyve, hardware virtualization. The tests only change VMs they
+create themselves (aliased `tf-acc-*`), so a node running other VMs can be
+used. Every setting is listed in `internal/provider/acc_test.go`.
 A SmartOS VM under QEMU/KVM works as the node. Its HVMs then run nested,
-so the Ubuntu VM the bhyve test creates may never finish booting (see
-above). The test still passes, because it only checks what vmadm reports and
-never logs into the guest.
+so the VMs the bhyve tests create may never finish booting (see above). The
+tests still pass, because they only check what vmadm reports and never log
+into the guest.
 
 To try a local build, point the CLI at it with `dev_overrides` in
 `~/.tofurc` (or `~/.terraformrc`):

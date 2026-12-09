@@ -17,6 +17,34 @@ type Image struct {
 	UUID, Name, Version string
 	// KernelVersion is the kernel_version tag of an lx image.
 	KernelVersion string
+	// DiskDriver and NICDriver are an HVM image's disk_driver and nic_driver.
+	DiskDriver, NICDriver string
+	// Bootrom is the image's requirements.bootrom.
+	Bootrom string
+	// NoCloud tags the image for cloud-init's NoCloud datasource, for which
+	// vmadm adds a CIDATA disk to the VM.
+	NoCloud bool
+}
+
+func (img Image) manifest() map[string]any {
+	tags := map[string]any{}
+	if img.KernelVersion != "" {
+		tags["kernel_version"] = img.KernelVersion
+	}
+	if img.NoCloud {
+		tags["org.smartos:cloudinit_datasource"] = "nocloud"
+	}
+	m := map[string]any{"uuid": img.UUID, "name": img.Name, "version": img.Version, "tags": tags}
+	if img.DiskDriver != "" {
+		m["disk_driver"] = img.DiskDriver
+	}
+	if img.NICDriver != "" {
+		m["nic_driver"] = img.NICDriver
+	}
+	if img.Bootrom != "" {
+		m["requirements"] = map[string]any{"bootrom": img.Bootrom}
+	}
+	return m
 }
 
 // Node is the state of one fake SmartOS node.
@@ -35,13 +63,14 @@ type Runner struct {
 	Commands []string
 	// Fail makes the next command starting with this prefix exit 1.
 	Fail map[string]string
-	// Reboots counts `vmadm reboot` per VM.
+	// Reboots counts `vmadm reboot` per VM, Stops `vmadm stop`.
 	Reboots map[string]int
+	Stops   map[string]int
 }
 
 // New returns a Runner with empty nodes of the given names.
 func New(nodes ...string) *Runner {
-	r := &Runner{Nodes: map[string]*Node{}, Fail: map[string]string{}, Reboots: map[string]int{}}
+	r := &Runner{Nodes: map[string]*Node{}, Fail: map[string]string{}, Reboots: map[string]int{}, Stops: map[string]int{}}
 	for _, n := range nodes {
 		r.Nodes[n] = &Node{VMs: map[string]map[string]any{}, Installed: map[string]Image{}, Available: map[string]Image{},
 			Sysinfo: map[string]any{"Manufacturer": "Supermicro", "Product": "Super Server"}}
@@ -135,7 +164,19 @@ func (r *Runner) Run(_ context.Context, nodeName, cmd string, stdin []byte) ([]b
 		if vm == nil {
 			return fail(cmd, "Unable to find VM "+args[2])
 		}
-		return update(vm, cmd, stdin)
+		return update(node, args[2], vm, cmd, stdin)
+	case "vmadm stop", "vmadm start":
+		vm := node.VMs[args[2]]
+		if vm == nil {
+			return fail(cmd, "Unable to find VM "+args[2])
+		}
+		want := map[string]string{"stop": "stopped", "start": "running"}[args[1]]
+		if vm["state"] == want {
+			return fail(cmd, fmt.Sprintf("VM is already %q", want))
+		}
+		vm["state"] = want
+		r.Stops[args[2]] += map[string]int{"stop": 1}[args[1]]
+		return nil, []byte("Successfully completed " + args[1] + " for VM " + args[2] + "\n"), nil
 	case "vmadm reboot":
 		vm := node.VMs[args[2]]
 		if vm == nil {
@@ -160,13 +201,7 @@ func (r *Runner) Run(_ context.Context, nodeName, cmd string, stdin []byte) ([]b
 		return nil, nil, nil
 	case "imgadm get":
 		if img, ok := node.Installed[args[2]]; ok {
-			tags := map[string]any{}
-			if img.KernelVersion != "" {
-				tags["kernel_version"] = img.KernelVersion
-			}
-			out, _ := json.Marshal(map[string]any{"manifest": map[string]any{
-				"uuid": img.UUID, "name": img.Name, "version": img.Version, "tags": tags,
-			}})
+			out, _ := json.Marshal(map[string]any{"manifest": img.manifest()})
 			return out, nil, nil
 		}
 		return fail(cmd, "imgadm get: error: image "+args[2]+" was not found")
@@ -178,7 +213,7 @@ func (r *Runner) Run(_ context.Context, nodeName, cmd string, stdin []byte) ([]b
 		if !ok {
 			return fail(cmd, "imgadm show: error (ImageNotFound): image \""+args[2]+"\" was not found")
 		}
-		out, _ := json.Marshal(map[string]any{"uuid": img.UUID, "name": img.Name, "version": img.Version})
+		out, _ := json.Marshal(img.manifest())
 		return out, nil, nil
 	case "imgadm import":
 		id := args[len(args)-1]
@@ -230,6 +265,12 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 				return fail(cmd, "missing .model option for NIC")
 			}
 		}
+		for _, d := range asList(vm["disks"]) {
+			if _, ok := d.(map[string]any)["model"]; !ok {
+				out, _ := json.Marshal(d)
+				return fail(cmd, "missing .model option for disk:\n"+string(out))
+			}
+		}
 	}
 	setDefault(vm, "autoboot", true)
 	setDefault(vm, "customer_metadata", map[string]any{})
@@ -255,27 +296,51 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 	}
 	for i, n := range nics {
 		nic := n.(map[string]any)
-		if ips, ok := nic["ips"].([]any); ok && len(ips) > 0 {
-			ip, _, _ := strings.Cut(ips[0].(string), "/")
-			nic["ip"] = ip
-		}
+		setIP(nic)
 		setDefault(nic, "mac", fmt.Sprintf("90:b8:d0:00:00:%02x", i))
 		if i == 0 && !hasPrimary {
 			nic["primary"] = true
 		}
 	}
 	disks, _ := vm["disks"].([]any)
-	for _, d := range disks {
+	var bootImage *Image
+	for i, d := range disks {
 		disk := d.(map[string]any)
 		setDefault(disk, "boot", false)
 		setDefault(disk, "compression", "off")
-		setDefault(disk, "model", "virtio")
+		disk["path"] = fmt.Sprintf("/dev/zvol/rdsk/zones/%s/disk%d", id, i)
 		if img, ok := disk["image_uuid"].(string); ok {
-			if _, installed := node.Installed[img]; !installed {
+			inst, installed := node.Installed[img]
+			if !installed {
 				return fail(cmd, "image "+img+" is not installed")
+			}
+			if bootImage == nil || disk["boot"] == true {
+				bootImage = &inst
 			}
 			setDefault(disk, "image_size", 10240.0)
 			setDefault(disk, "size", disk["image_size"])
+		}
+	}
+	// Like vmadm: the boot image's required bootrom applies when none is
+	// given, and a NoCloud image gets a CIDATA disk recorded in
+	// internal_metadata, with the quota raised to hold it.
+	if bootImage != nil {
+		if bootImage.Bootrom != "" {
+			setDefault(vm, "bootrom", bootImage.Bootrom)
+		}
+		if bootImage.NoCloud {
+			path := fmt.Sprintf("/dev/zvol/rdsk/zones/%s/disk%d", id, len(disks))
+			vm["disks"] = append(disks, map[string]any{
+				"path": path, "size": 16.0, "block_size": 512.0, "boot": false,
+				"model": "virtio", "media": "disk", "compression": "off",
+			})
+			vm["internal_metadata"] = map[string]any{smartos.NoCloudPathKey: path}
+			if fds, ok := vm["flexible_disk_size"].(float64); ok {
+				vm["flexible_disk_size"] = fds + 16
+			}
+			if q, _ := vm["quota"].(float64); q < 1 {
+				vm["quota"] = q + 1
+			}
 		}
 	}
 
@@ -294,10 +359,16 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 	return nil, []byte("Successfully created VM " + id + "\n"), nil
 }
 
-func update(vm map[string]any, cmd string, stdin []byte) ([]byte, []byte, error) {
+func update(node *Node, id string, vm map[string]any, cmd string, stdin []byte) ([]byte, []byte, error) {
 	var u map[string]any
 	if err := json.Unmarshal(stdin, &u); err != nil {
 		return fail(cmd, "invalid JSON payload: "+err.Error())
+	}
+	if msg := updateNICs(node, vm, u); msg != "" {
+		return fail(cmd, msg)
+	}
+	if msg := updateDisks(id, vm, u); msg != "" {
+		return fail(cmd, msg)
 	}
 	md, _ := vm["customer_metadata"].(map[string]any)
 	if md == nil {
@@ -314,6 +385,7 @@ func update(vm map[string]any, cmd string, stdin []byte) ([]byte, []byte, error)
 			for _, mk := range v.([]any) {
 				delete(md, mk.(string))
 			}
+		case "add_nics", "update_nics", "remove_nics", "add_disks", "update_disks", "remove_disks":
 		default:
 			vm[k] = v
 		}
@@ -328,6 +400,184 @@ func update(vm map[string]any, cmd string, stdin []byte) ([]byte, []byte, error)
 	}
 	clearDefaults(vm)
 	return nil, []byte("Successfully updated VM\n"), nil
+}
+
+// updateNICs applies add_nics, update_nics and remove_nics as vmadm does:
+// NICs are picked by MAC, an lx zone's netN becomes ethN, an HVM NIC needs a
+// model, and the primary flag stays on exactly one NIC. It returns vmadm's
+// error message, or "".
+func updateNICs(node *Node, vm map[string]any, u map[string]any) string {
+	nics := asList(vm["nics"])
+	byMAC := func(mac any) map[string]any {
+		for _, n := range nics {
+			if n.(map[string]any)["mac"] == mac {
+				return n.(map[string]any)
+			}
+		}
+		return nil
+	}
+	setPrimary := func(nic map[string]any) {
+		for _, n := range nics {
+			delete(n.(map[string]any), "primary")
+		}
+		nic["primary"] = true
+	}
+	for _, a := range asList(u["add_nics"]) {
+		nic := a.(map[string]any)
+		if nic["mac"] == nil {
+			return "fake: add_nics without mac"
+		}
+		if byMAC(nic["mac"]) != nil {
+			return fmt.Sprintf("Cannot add multiple NICs with the same MAC: %s", nic["mac"])
+		}
+		for _, other := range node.VMs {
+			for _, on := range asList(other["nics"]) {
+				if on.(map[string]any)["mac"] == nic["mac"] {
+					return "dladm: vnic creation failed: MAC address is already in use"
+				}
+			}
+		}
+		if (vm["brand"] == "bhyve" || vm["brand"] == "kvm") && nic["model"] == nil {
+			return "missing .model option for NIC"
+		}
+		if name, _ := nic["interface"].(string); vm["brand"] == "lx" && strings.HasPrefix(name, "net") {
+			nic["interface"] = "eth" + strings.TrimPrefix(name, "net")
+		}
+		setIP(nic)
+		nics = append(nics, nic)
+		if nic["primary"] == true {
+			setPrimary(nic)
+		}
+	}
+	for _, a := range asList(u["update_nics"]) {
+		upd := a.(map[string]any)
+		nic := byMAC(upd["mac"])
+		if nic == nil {
+			return fmt.Sprintf("Cannot update NIC %s: not found", upd["mac"])
+		}
+		for k, v := range upd {
+			nic[k] = v
+		}
+		setIP(nic)
+		if upd["primary"] == true {
+			setPrimary(nic)
+		}
+	}
+	for _, mac := range asList(u["remove_nics"]) {
+		kept := nics[:0]
+		for _, n := range nics {
+			if n.(map[string]any)["mac"] != mac {
+				kept = append(kept, n)
+			}
+		}
+		nics = kept
+	}
+	if len(nics) > 0 {
+		hasPrimary := false
+		for _, n := range nics {
+			if n.(map[string]any)["primary"] == true {
+				hasPrimary = true
+			}
+		}
+		if !hasPrimary {
+			nics[0].(map[string]any)["primary"] = true
+		}
+	}
+	if _, ok := vm["nics"]; ok || len(nics) > 0 {
+		vm["nics"] = nics
+	}
+	return ""
+}
+
+func setIP(nic map[string]any) {
+	if ips, ok := nic["ips"].([]any); ok && len(ips) > 0 {
+		ip, _, _ := strings.Cut(ips[0].(string), "/")
+		nic["ip"] = ip
+	}
+}
+
+// updateDisks applies add_disks, update_disks and remove_disks as vmadm does:
+// only while the VM is stopped, picking disks by path, refusing to shrink, and
+// only within flexible_disk_size (without it there is no room for more). It
+// returns vmadm's error message, or "".
+func updateDisks(id string, vm map[string]any, u map[string]any) string {
+	adds, upds, rems := asList(u["add_disks"]), asList(u["update_disks"]), asList(u["remove_disks"])
+	if len(adds)+len(upds)+len(rems) == 0 {
+		return ""
+	}
+	if vm["state"] != "stopped" {
+		return fmt.Sprintf("updates to disks are only allowed when state is \"stopped\", currently: %s", vm["state"])
+	}
+	// Work on a copy, so that a refused update changes nothing.
+	var disks []any
+	b, _ := json.Marshal(vm["disks"])
+	_ = json.Unmarshal(b, &disks)
+	total := func() float64 {
+		t := 0.0
+		for _, d := range disks {
+			sz, _ := d.(map[string]any)["size"].(float64)
+			t += sz
+		}
+		return t
+	}
+	fds, hasFDS := vm["flexible_disk_size"].(float64)
+	for _, r := range rems {
+		kept := disks[:0]
+		for _, d := range disks {
+			if d.(map[string]any)["path"] != r {
+				kept = append(kept, d)
+			}
+		}
+		disks = kept
+	}
+	for _, a := range upds {
+		upd := a.(map[string]any)
+		var disk map[string]any
+		for _, d := range disks {
+			if d.(map[string]any)["path"] == upd["path"] {
+				disk = d.(map[string]any)
+			}
+		}
+		if disk == nil {
+			return fmt.Sprintf("Cannot update disk %s: not found", upd["path"])
+		}
+		if sz, ok := upd["size"].(float64); ok {
+			if cur, _ := disk["size"].(float64); sz < cur {
+				return fmt.Sprintf("cannot resize disk: new size must be greater than current size. (%v > %v)", cur, sz)
+			}
+		}
+		for k, v := range upd {
+			disk[k] = v
+		}
+	}
+	next := len(asList(vm["disks"]))
+	for _, a := range adds {
+		disk := a.(map[string]any)
+		if disk["model"] == nil {
+			out, _ := json.Marshal(disk)
+			return "missing .model option for disk:\n" + string(out)
+		}
+		setDefault(disk, "boot", false)
+		setDefault(disk, "compression", "off")
+		if _, ok := disk["image_uuid"]; ok {
+			setDefault(disk, "image_size", 10240.0)
+			setDefault(disk, "size", disk["image_size"])
+		}
+		disk["path"] = fmt.Sprintf("/dev/zvol/rdsk/zones/%s/disk%d", id, next)
+		next++
+		disks = append(disks, disk)
+	}
+	grows := len(adds) > 0
+	for _, a := range upds {
+		if _, ok := a.(map[string]any)["size"]; ok {
+			grows = true
+		}
+	}
+	if grows && (!hasFDS || total() > fds) {
+		return fmt.Sprintf("first of 1 error: Command failed: cannot create 'zones/%s/disk%d': out of space", id, next-1)
+	}
+	vm["disks"] = disks
+	return ""
 }
 
 func listImages(images map[string]Image, filters []string) ([]byte, []byte, error) {

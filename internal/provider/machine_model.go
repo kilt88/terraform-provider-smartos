@@ -189,20 +189,7 @@ func (p machineModel) toMachine(ctx context.Context) (smartos.Machine, diag.Diag
 		diags.Append(p.NICs.ElementsAs(ctx, &nics, false)...)
 	}
 	for _, n := range nics {
-		m.NICs = append(m.NICs, smartos.NIC{
-			Interface:              n.Interface.ValueString(),
-			NICTag:                 n.NICTag.ValueString(),
-			IPs:                    listStrings(ctx, n.IPs, &diags),
-			Gateways:               listStrings(ctx, n.Gateways, &diags),
-			Model:                  strPtr(n.Model),
-			Primary:                boolPtr(n.Primary),
-			VLANID:                 int64Ptr(n.VLANID),
-			AllowIPSpoofing:        boolPtr(n.AllowIPSpoofing),
-			AllowMACSpoofing:       boolPtr(n.AllowMACSpoofing),
-			AllowRestrictedTraffic: boolPtr(n.AllowRestrictedTraffic),
-			VRRPVRID:               int64Ptr(n.VRRPVRID),
-			VRRPPrimaryIP:          strPtr(n.VRRPPrimaryIP),
-		})
+		m.NICs = append(m.NICs, n.toAPI(ctx, &diags))
 	}
 
 	var disks []diskModel
@@ -210,16 +197,37 @@ func (p machineModel) toMachine(ctx context.Context) (smartos.Machine, diag.Diag
 		diags.Append(p.Disks.ElementsAs(ctx, &disks, false)...)
 	}
 	for _, d := range disks {
-		m.Disks = append(m.Disks, smartos.Disk{
-			Boot:        boolPtr(d.Boot),
-			Compression: strPtr(d.Compression),
-			ImageUUID:   strPtr(d.ImageUUID),
-			ImageSize:   int64Ptr(d.ImageSize),
-			Model:       strPtr(d.Model),
-			Size:        int64Ptr(d.Size),
-		})
+		m.Disks = append(m.Disks, d.toAPI())
 	}
 	return m, diags
+}
+
+func (n nicModel) toAPI(ctx context.Context, diags *diag.Diagnostics) smartos.NIC {
+	return smartos.NIC{
+		Interface:              n.Interface.ValueString(),
+		NICTag:                 n.NICTag.ValueString(),
+		IPs:                    listStrings(ctx, n.IPs, diags),
+		Gateways:               listStrings(ctx, n.Gateways, diags),
+		Model:                  strPtr(n.Model),
+		Primary:                boolPtr(n.Primary),
+		VLANID:                 int64Ptr(n.VLANID),
+		AllowIPSpoofing:        boolPtr(n.AllowIPSpoofing),
+		AllowMACSpoofing:       boolPtr(n.AllowMACSpoofing),
+		AllowRestrictedTraffic: boolPtr(n.AllowRestrictedTraffic),
+		VRRPVRID:               int64Ptr(n.VRRPVRID),
+		VRRPPrimaryIP:          strPtr(n.VRRPPrimaryIP),
+	}
+}
+
+func (d diskModel) toAPI() smartos.Disk {
+	return smartos.Disk{
+		Boot:        boolPtr(d.Boot),
+		Compression: strPtr(d.Compression),
+		ImageUUID:   strPtr(d.ImageUUID),
+		ImageSize:   int64Ptr(d.ImageSize),
+		Model:       strPtr(d.Model),
+		Size:        int64Ptr(d.Size),
+	}
 }
 
 // How a value read from vmadm is combined with the one Terraform has.
@@ -289,14 +297,20 @@ func (p *machineModel) merge(ctx context.Context, mode mergeMode, node string, m
 	p.RAM = pick(mode, p.RAM, int64Value(m.RAM))
 	p.VCPUs = pick(mode, p.VCPUs, int64Value(m.VCPUs))
 	p.BhyveExtraOpts = pick(mode, p.BhyveExtraOpts, strValue(m.BhyveExtraOpts))
-	// bios is the default bootrom, which vmadm reports once it has been set:
-	// it matches a configuration that leaves bootrom out.
-	bootrom := strValue(m.Bootrom)
-	if p.Bootrom.IsNull() && bootrom.ValueString() == smartos.DefaultBoot {
-		bootrom = types.StringNull()
+	// A bootrom left out of the configuration is vmadm's to choose: bios by
+	// default, which vmadm reports once it has been set, or the bootrom the
+	// image requires (uefi for NoCloud images). Report it only when managed.
+	if !p.Bootrom.IsNull() {
+		p.Bootrom = pick(mode, p.Bootrom, strValue(m.Bootrom))
 	}
-	p.Bootrom = pick(mode, p.Bootrom, bootrom)
-	p.FlexibleDiskSize = pick(mode, p.FlexibleDiskSize, int64Value(m.FlexibleDiskSize))
+	// vmadm adds the CIDATA disk of a NoCloud image to the flexible_disk_size
+	// it is created with: that is still the size asked for.
+	fds := int64Value(m.FlexibleDiskSize)
+	if m.FlexibleDiskSize != nil && m.NoCloudDiskSize > 0 && !p.FlexibleDiskSize.IsNull() && !p.FlexibleDiskSize.IsUnknown() &&
+		*m.FlexibleDiskSize == p.FlexibleDiskSize.ValueInt64()+m.NoCloudDiskSize {
+		fds = p.FlexibleDiskSize
+	}
+	p.FlexibleDiskSize = pick(mode, p.FlexibleDiskSize, fds)
 	p.VNCPassword = pick(mode, p.VNCPassword, strValue(m.VNCPassword))
 	p.VNCPort = pick(mode, p.VNCPort, int64Value(m.VNCPort))
 	var resolvers []string

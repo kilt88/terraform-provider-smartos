@@ -11,7 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
@@ -67,12 +70,20 @@ func serveConn(conn net.Conn, cfg *ssh.ServerConfig) {
 		return
 	}
 	go ssh.DiscardRequests(reqs)
+	var active atomic.Int32
 	for nc := range chans {
+		// Like sshd's MaxSessions (10 by default).
+		if active.Load() >= 10 {
+			nc.Reject(ssh.Prohibited, "open failed")
+			continue
+		}
 		ch, chReqs, err := nc.Accept()
 		if err != nil {
 			continue
 		}
+		active.Add(1)
 		go func() {
+			defer active.Add(-1)
 			defer ch.Close()
 			for req := range chReqs {
 				if req.Type != "exec" {
@@ -85,6 +96,8 @@ func serveConn(conn net.Conn, cfg *ssh.ServerConfig) {
 				switch cmd {
 				case "echo-stdin":
 					io.Copy(ch, ch)
+				case "sleep":
+					time.Sleep(200 * time.Millisecond)
 				case "fail":
 					io.WriteString(ch.Stderr(), "it broke\n")
 					status = 3
@@ -145,6 +158,40 @@ func TestSSHRunner(t *testing.T) {
 
 	if _, _, err := r.Run(ctx, "gz2", "echo-stdin", nil); err == nil || !strings.Contains(err.Error(), "gz1") {
 		t.Errorf("unknown node: %v", err)
+	}
+}
+
+// TestSSHRunnerParallel runs more commands at once than the server allows
+// sessions on one connection: they wait their turn rather than fail, and a
+// refused session does not break the others.
+func TestSSHRunnerParallel(t *testing.T) {
+	srv := startServer(t)
+	r, err := NewSSHRunner(SSHConfig{
+		Hosts:          map[string]string{"gz1": srv.addr},
+		User:           "root",
+		Password:       "secret",
+		KnownHostsFile: writeKnownHosts(t, srv.addr, srv.hostKey),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 25)
+	for range 25 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := r.Run(context.Background(), "gz1", "sleep", nil); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
 	}
 }
 

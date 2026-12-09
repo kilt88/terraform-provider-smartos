@@ -240,3 +240,64 @@ func TestPrimaryIP(t *testing.T) {
 		}
 	}
 }
+
+func TestHVMModelsAndNoCloudDisk(t *testing.T) {
+	ctx := context.Background()
+	c, fake := newClient()
+	const img = "95766d4b-a225-4755-b630-1eae6b34b447"
+	fake.AddAvailableImage("gz1", smartostest.Image{
+		UUID: img, Name: "alpine-3.23-nocloud", Version: "20260501",
+		DiskDriver: "ide", NICDriver: "e1000", Bootrom: "uefi", NoCloud: true,
+	})
+	id, err := c.CreateMachine(ctx, "gz1", smartos.Machine{
+		Brand: "bhyve",
+		Disks: []smartos.Disk{{Boot: ptr(true), ImageUUID: ptr(img)}, {Size: ptr(int64(1024))}},
+		NICs:  []smartos.NIC{{Interface: "net0", NICTag: "admin", IPs: []string{"dhcp"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := fake.VM("gz1", id)
+	if n := len(raw["disks"].([]any)); n != 3 {
+		t.Fatalf("vmadm should hold 2 disks plus CIDATA, has %d", n)
+	}
+	m, err := c.GetMachine(ctx, "gz1", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Disks) != 2 {
+		t.Fatalf("GetMachine should hide the CIDATA disk, got %d disks", len(m.Disks))
+	}
+	for i, d := range m.Disks {
+		if d.Model == nil || *d.Model != "ide" {
+			t.Errorf("disk %d model %v, want the image's disk_driver ide", i, d.Model)
+		}
+	}
+	if m.NICs[0].Model == nil || *m.NICs[0].Model != "e1000" {
+		t.Errorf("NIC model %v, want the image's nic_driver e1000", m.NICs[0].Model)
+	}
+	if m.Bootrom == nil || *m.Bootrom != "uefi" {
+		t.Errorf("bootrom %v, want uefi from the image", m.Bootrom)
+	}
+}
+
+// TestRebootFallsBackToStopStart covers zones whose reboot command vmadm
+// cannot use (Void Linux): vmadm reboot times out with the zone never
+// restarted, so the client stops and starts it instead.
+func TestRebootFallsBackToStopStart(t *testing.T) {
+	ctx := context.Background()
+	c, fake := newClient()
+	id, err := c.CreateMachine(ctx, "gz1", smartos.Machine{Brand: "joyent", ImageUUID: ptr(imageUUID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake.Fail["vmadm reboot"] = "timed out waiting for zone to reboot"
+	rebooted, err := c.RebootMachine(ctx, "gz1", id)
+	if err != nil || !rebooted {
+		t.Fatalf("RebootMachine = %v, %v", rebooted, err)
+	}
+	if fake.Stops[id] != 1 || fake.VM("gz1", id)["state"] != "running" {
+		t.Errorf("not stopped and started: %d stops, state %v", fake.Stops[id], fake.VM("gz1", id)["state"])
+	}
+}

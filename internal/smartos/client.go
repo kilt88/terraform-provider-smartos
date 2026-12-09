@@ -88,12 +88,31 @@ func (c *Client) CreateMachine(ctx context.Context, node string, m Machine) (str
 		}
 	}
 
-	// vmadm requires a model on every NIC of an HVM; default it as Triton does.
+	// vmadm requires a model on every disk and NIC of an HVM. Default them
+	// as Triton does: to the boot image's disk_driver and nic_driver, or
+	// to virtio.
 	if m.Brand == "bhyve" || m.Brand == "kvm" {
+		diskModel, nicModel := "virtio", "virtio"
+		if img := bootImage(m.Disks); img != "" {
+			man, err := c.installedManifest(ctx, node, img)
+			if err != nil {
+				return "", err
+			}
+			if man.DiskDriver != "" {
+				diskModel = man.DiskDriver
+			}
+			if man.NICDriver != "" {
+				nicModel = man.NICDriver
+			}
+		}
+		for i := range m.Disks {
+			if m.Disks[i].Model == nil || *m.Disks[i].Model == "" {
+				m.Disks[i].Model = &diskModel
+			}
+		}
 		for i := range m.NICs {
 			if m.NICs[i].Model == nil || *m.NICs[i].Model == "" {
-				virtio := "virtio"
-				m.NICs[i].Model = &virtio
+				m.NICs[i].Model = &nicModel
 			}
 		}
 	}
@@ -153,7 +172,26 @@ func (c *Client) GetMachine(ctx context.Context, node, id string) (*Machine, err
 	if err := json.Unmarshal(out, &m); err != nil {
 		return nil, fmt.Errorf("parsing vmadm get output: %w", err)
 	}
+	m.withoutNoCloudDisk()
 	return &m, nil
+}
+
+// bootImage returns the image on the boot disk, or on the first disk with
+// an image when none is marked boot.
+func bootImage(disks []Disk) string {
+	image := ""
+	for _, d := range disks {
+		if d.ImageUUID == nil || *d.ImageUUID == "" {
+			continue
+		}
+		if d.Boot != nil && *d.Boot {
+			return *d.ImageUUID
+		}
+		if image == "" {
+			image = *d.ImageUUID
+		}
+	}
+	return image
 }
 
 // UpdateMachine applies u to the VM. An empty update does nothing.
@@ -174,10 +212,111 @@ func (c *Client) UpdateMachine(ctx context.Context, node, id string, u MachineUp
 	return nil
 }
 
+// RestartError reports that an update was saved but the VM could not be
+// stopped, started or rebooted to apply it.
+type RestartError struct {
+	Op  string // stop, start or reboot
+	Err error
+}
+
+func (e *RestartError) Error() string { return fmt.Sprintf("vmadm %s: %v", e.Op, e.Err) }
+func (e *RestartError) Unwrap() error { return e.Err }
+
+// ApplyUpdate applies u to the VM m, as GetMachine returned it, and restarts
+// a running VM when the change only takes effect then. It reports whether
+// the VM was restarted.
+//
+//   - Disk changes: vmadm accepts them only while the VM is stopped, so a
+//     running VM is stopped (gracefully; vmadm halts it after 180 seconds),
+//     updated and started again. Everything else is applied first, so that
+//     a raised flexible_disk_size is in place before disks are added or
+//     grown into it.
+//   - NIC changes on any brand, and an HVM's memory, CPUs, bootrom,
+//     bhyve_extra_opts and VNC: a running VM is rebooted.
+//
+// New NICs get a MAC, and on an HVM a model, as in CreateMachine; new HVM
+// disks get a model.
+func (c *Client) ApplyUpdate(ctx context.Context, node string, m *Machine, u MachineUpdate) (bool, error) {
+	hvm := m.Brand == "bhyve" || m.Brand == "kvm"
+	nicModel, diskModel := "virtio", "virtio"
+	for _, n := range m.NICs {
+		if n.Model != nil && *n.Model != "" {
+			nicModel = *n.Model
+			break
+		}
+	}
+	for _, d := range m.Disks {
+		if d.Model != nil && *d.Model != "" {
+			diskModel = *d.Model
+			break
+		}
+	}
+	for i := range u.AddNICs {
+		if u.AddNICs[i].MAC == "" {
+			mac, err := randomMAC()
+			if err != nil {
+				return false, err
+			}
+			u.AddNICs[i].MAC = mac
+		}
+		if hvm && (u.AddNICs[i].Model == nil || *u.AddNICs[i].Model == "") {
+			u.AddNICs[i].Model = &nicModel
+		}
+	}
+	for i := range u.AddDisks {
+		if u.AddDisks[i].Model == nil || *u.AddDisks[i].Model == "" {
+			u.AddDisks[i].Model = &diskModel
+		}
+		if img := u.AddDisks[i].ImageUUID; img != nil && *img != "" {
+			if err := c.EnsureImage(ctx, node, *img); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	if !u.ChangesDisks() {
+		if err := c.UpdateMachine(ctx, node, m.UUID, u); err != nil {
+			return false, err
+		}
+		if !u.NeedsReboot(hvm) {
+			return false, nil
+		}
+		rebooted, err := c.RebootMachine(ctx, node, m.UUID)
+		if err != nil {
+			return false, &RestartError{Op: "reboot", Err: err}
+		}
+		return rebooted, nil
+	}
+
+	disks := MachineUpdate{AddDisks: u.AddDisks, UpdateDisks: u.UpdateDisks, RemoveDisks: u.RemoveDisks}
+	u.AddDisks, u.UpdateDisks, u.RemoveDisks = nil, nil, nil
+	running := m.State == "running"
+	if running {
+		if _, err := c.run(ctx, node, "vmadm stop "+m.UUID, nil); err != nil {
+			return false, fmt.Errorf("stopping the VM to change its disks: vmadm stop: %w", err)
+		}
+	}
+	err := c.UpdateMachine(ctx, node, m.UUID, u)
+	if err == nil {
+		err = c.UpdateMachine(ctx, node, m.UUID, disks)
+	}
+	if running {
+		// Start it again even when the update failed, as it was before.
+		if _, serr := c.run(context.WithoutCancel(ctx), node, "vmadm start "+m.UUID, nil); serr != nil {
+			if err != nil {
+				return false, fmt.Errorf("%w; then starting the VM again failed too: vmadm start: %v", err, serr)
+			}
+			return false, &RestartError{Op: "start", Err: serr}
+		}
+	}
+	return running && err == nil, err
+}
+
 // RebootMachine reboots the VM if it is running, and reports whether it
 // did. vmadm refuses to reboot a VM in any other state; a stopped VM picks
 // up its new configuration when it next starts anyway. vmadm reboot returns
-// once the VM is running again.
+// once the VM is running again. A VM that vmadm fails to reboot without it
+// having restarted is stopped and started instead.
 func (c *Client) RebootMachine(ctx context.Context, node, id string) (bool, error) {
 	m, err := c.GetMachine(ctx, node, id)
 	if err != nil {
@@ -186,8 +325,23 @@ func (c *Client) RebootMachine(ctx context.Context, node, id string) (bool, erro
 	if m.State != "running" {
 		return false, nil
 	}
-	if _, err := c.run(ctx, node, "vmadm reboot "+id, nil); err != nil {
+	_, err = c.run(ctx, node, "vmadm reboot "+id, nil)
+	if err == nil {
+		return true, nil
+	}
+	// vmadm reboots a zone by running its reboot command, which some lx
+	// images (Void Linux) ignore: vmadm then times out with the zone never
+	// restarted. Stop it instead (vmadm halts a zone that does not shut
+	// down within 60 seconds) and start it again.
+	after, gerr := c.GetMachine(ctx, node, id)
+	if gerr != nil || after.State != "running" || after.BootTimestamp != m.BootTimestamp {
 		return false, fmt.Errorf("vmadm reboot: %w", err)
+	}
+	if _, serr := c.run(ctx, node, "vmadm stop "+id, nil); serr != nil {
+		return false, fmt.Errorf("vmadm reboot: %w; then vmadm stop: %v", err, serr)
+	}
+	if _, serr := c.run(ctx, node, "vmadm start "+id, nil); serr != nil {
+		return false, fmt.Errorf("vmadm reboot: %w; then vmadm start: %v", err, serr)
 	}
 	return true, nil
 }
@@ -220,21 +374,35 @@ func (c *Client) EnsureImage(ctx context.Context, node, id string) error {
 	return nil
 }
 
-// imageKernelVersion returns the kernel_version tag of an installed image.
-func (c *Client) imageKernelVersion(ctx context.Context, node, id string) (string, error) {
+// manifest is the part of an image manifest the provider uses.
+type manifest struct {
+	Tags       map[string]any `json:"tags"`
+	DiskDriver string         `json:"disk_driver"`
+	NICDriver  string         `json:"nic_driver"`
+}
+
+// installedManifest returns the manifest of an image installed on the node.
+func (c *Client) installedManifest(ctx context.Context, node, id string) (*manifest, error) {
 	out, err := c.run(ctx, node, "imgadm get "+id, nil)
 	if err != nil {
-		return "", fmt.Errorf("imgadm get: %w", err)
+		return nil, fmt.Errorf("imgadm get: %w", err)
 	}
 	var img struct {
-		Manifest struct {
-			Tags map[string]any `json:"tags"`
-		} `json:"manifest"`
+		Manifest manifest `json:"manifest"`
 	}
 	if err := json.Unmarshal(out, &img); err != nil {
-		return "", fmt.Errorf("parsing imgadm get output: %w", err)
+		return nil, fmt.Errorf("parsing imgadm get output: %w", err)
 	}
-	kv, _ := img.Manifest.Tags["kernel_version"].(string)
+	return &img.Manifest, nil
+}
+
+// imageKernelVersion returns the kernel_version tag of an installed image.
+func (c *Client) imageKernelVersion(ctx context.Context, node, id string) (string, error) {
+	man, err := c.installedManifest(ctx, node, id)
+	if err != nil {
+		return "", err
+	}
+	kv, _ := man.Tags["kernel_version"].(string)
 	if kv == "" {
 		return "", fmt.Errorf("image %s has no kernel_version tag: set kernel_version for this lx zone", id)
 	}
