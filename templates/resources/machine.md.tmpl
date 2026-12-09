@@ -37,14 +37,14 @@ A stopped VM is changed without being started. If a restart fails, the apply fai
 
 What the guest makes of a change is up to the guest. On the bare-metal test node:
 
-- **Root disk growth:** Ubuntu 24.04, Debian 13, Debian 13.3 NoCloud and Alpine NoCloud grew their root partition and filesystem to fill a larger boot disk at the next boot. Other disks are not grown: run `growpart` and `resize2fs` or `xfs_growfs` in the guest.
-- **NIC changes on NoCloud images:** cloud-init applies the NoCloud network configuration only on first boot, so Debian 13.3 NoCloud and Alpine NoCloud did not configure NICs added later. Images using SmartOS metadata (Ubuntu 24.04, Debian 13) did.
+- **Root disk growth:** Ubuntu 24.04, Debian 13, Debian 13.3 NoCloud and Alpine NoCloud grew their root partition and filesystem to fill a larger boot disk at the next boot. FreeBSD 15 NoCloud grows its ZFS root only on first boot; after a later resize, run `gpart recover vtbd0`, `gpart resize -i 5 vtbd0` and `zpool online -e zroot vtbd0p5` as root. Other disks are not grown: run `growpart` and `resize2fs` or `xfs_growfs` in the guest.
+- **NIC changes on NoCloud images:** cloud-init applies the NoCloud network configuration only on first boot, so Debian 13.3 NoCloud, Alpine NoCloud and FreeBSD 15 NoCloud did not configure NICs added later. Images using SmartOS metadata (Ubuntu 24.04, Debian 13) did.
 - **Talos** ignores the ACPI shutdown request, so vmadm halts it after its 180-second timeout and disk changes take about three minutes.
 - With two NICs on the same subnet, some guests (the Rocky, AlmaLinux, CentOS and Void lx zones, and the Debian 13 VMs once `primary` moved) sometimes did not answer SSH on their primary address. vmadm reported both NICs correctly; the guest side was not investigated.
 
 ## NoCloud images
 
-Some HVM images, such as `alpine-3.23-nocloud`, `debian-13.3-nocloud` and `talos-1.12-nocloud`, are built for cloud-init's NoCloud datasource and carry the tag `org.smartos:cloudinit_datasource = nocloud`. For these, vmadm:
+Some HVM images, such as `alpine-3.23-nocloud`, `debian-13.3-nocloud`, `freebsd-15.0-nocloud` and `talos-1.12-nocloud`, are built for cloud-init's NoCloud datasource and carry the tag `org.smartos:cloudinit_datasource = nocloud`. For these, vmadm:
 
 - adds a small CIDATA disk holding the cloud-init `meta-data`, `network-config` and `user-data`, and raises `quota` to make room. The provider leaves this disk out of `disks`, so it never shows up as a change;
 - sets the bootrom the image requires (`uefi`) when `bootrom` is not set;
@@ -88,6 +88,7 @@ The newest image of each of these was created, checked for a clean plan, importe
 | `bhyve` | `debian-13.3-nocloud` | 20260501 | Works |
 | `bhyve` | `alpine-3.23-nocloud` | 20260501 | Works |
 | `bhyve` | `talos-1.12-nocloud` | 20260430 | Boots; Talos API answers on port 50000 (no SSH by design) |
+| `bhyve` | `freebsd-15.0-nocloud` (uefi) | 20260311 | Works. The key in `cloud-init:user-data` goes to the `freebsd` user; root login is refused. |
 | `bhyve` | `debian-13` | 20260430 | Guest hangs: one vCPU busy, no console output. Use the 20260414 image. |
 | `bhyve` | `rocky-10`, `almalinux-10`, `oraclelinux-10` | 20260430 | Not bootable on that CPU (see below) |
 
