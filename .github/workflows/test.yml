@@ -37,6 +37,15 @@ jobs:
       - uses: jdx/mise-action@v2
         with:
           install_args: go
-      - run: mise use -g ${{ matrix.cli == 'tofu' && 'opentofu' || 'terraform' }}@${{ matrix.version }}
-      - run: make test-${{ matrix.cli == 'tofu' && 'tofu' || 'terraform' }} ${{ matrix.cli == 'tofu' && 'TOFU' || 'TERRAFORM' }}=$(mise which ${{ matrix.cli }})
-      - run: TF=$(mise which ${{ matrix.cli }}) ./scripts/check-examples.sh
+      # mise.toml pins another version, so ask for this one by name, and check
+      # that it is what we got.
+      - name: install ${{ matrix.cli }} ${{ matrix.version }}
+        run: |
+          tool=${{ matrix.cli == 'tofu' && 'opentofu' || 'terraform' }}@${{ matrix.version }}
+          mise install "$tool"
+          cli=$(mise exec "$tool" -- which ${{ matrix.cli }})
+          "$cli" version | tee version.txt
+          grep -qF ' v${{ matrix.version }}.' version.txt
+          echo "CLI=$cli" >> "$GITHUB_ENV"
+      - run: make test-${{ matrix.cli }} ${{ matrix.cli == 'tofu' && 'TOFU' || 'TERRAFORM' }}="$CLI"
+      - run: TF="$CLI" ./scripts/check-examples.sh
