@@ -1,0 +1,61 @@
+---
+page_title: "Examples"
+description: |-
+  Complete configurations for OpenTofu and Terraform, from one zone to a load-balanced web stack.
+---
+
+# Examples
+
+Six complete configurations, each adding a few ideas to the one before. They work unchanged in OpenTofu 1.6 or later and Terraform 1.5 or later: use `tofu` or `terraform` as you like. The files, with the variable declarations left out here, are in [examples/](https://github.com/kilt88/terraform-provider-smartos/tree/trunk/examples). For encrypted state and other things only OpenTofu can do, continue with [OpenTofu-only features](opentofu.md).
+
+To run one, change the node and network to yours, check that the addresses it uses are free, and add the node's host key with `ssh-keyscan gz1.example.com >> ~/.ssh/known_hosts`. Then:
+
+```shell
+tofu init
+tofu plan
+tofu apply
+```
+
+## 1. A first zone
+
+The least you need: a provider, an image and a zone. `node_name` is a key of the provider's `hosts`. The image is imported onto the node if it is not installed.
+
+{{ codefile "terraform" "examples/01-first-zone/main.tf" }}
+
+## 2. SSH and provisioning
+
+A zone you can log in to, running nginx. Native images do not install SSH keys from metadata, so the `user-script` does it. Provisioners need a `connection` with a `host`; if your machine cannot reach the guests directly, set `bastion_host` to a machine that can, such as the global zone.
+
+{{ codefile "terraform" "examples/02-ssh-and-provisioning/main.tf" }}
+
+## 3. A bhyve VM
+
+A Debian VM with a second disk for data. To grow it, raise `data_disk_gib` and apply: the provider stops the VM, grows the disk and starts it, and the `user-script` grows the filesystem. `flexible_disk_size` leaves room for that. See [Changing a VM](../resources/machine.md#changing-a-vm) for what is changed in place and what is replaced.
+
+{{ codefile "terraform" "examples/03-bhyve-vm/main.tf" }}
+
+## 4. Many zones from a map
+
+One resource, as many zones as the map has entries, native and LX side by side. Adding an entry creates a zone; removing one destroys it and leaves the rest alone. The commented `import` block adopts a zone that already exists.
+
+{{ codefile "terraform" "examples/04-many-zones/main.tf" }}
+
+## 5. A module, on two nodes
+
+The zone becomes a module, so that each use is a few lines. One provider configuration reaches both nodes.
+
+{{ codefile "terraform" "examples/05-module/main.tf" }}
+
+The module, in `examples/modules/smartos-zone`. Its precondition catches a wrong gateway at plan time, before anything is created:
+
+{{ codefile "terraform" "examples/modules/smartos-zone/main.tf" }}
+
+## 6. A web stack
+
+A load balancer and a pool of web zones, from the same module. Try it with `-var web_count=3`: the new zone is created, and `terraform_data.lb_config` pushes a new nginx configuration to the load balancer without rebuilding it. The new zone takes about a minute to install nginx; until then the load balancer skips it.
+
+{{ codefile "terraform" "examples/06-web-stack/main.tf" }}
+
+The template for nginx.conf:
+
+{{ codefile "nginx" "examples/06-web-stack/templates/nginx.conf.tftpl" }}

@@ -10,7 +10,7 @@ variable "vnc_password" {
 data "smartos_image" "base" {
   node_name = "gz1"
   name      = "base-64-lts"
-  version   = "24.4.1"
+  version   = "25.4.0"
 }
 
 # A native zone.
@@ -49,7 +49,7 @@ resource "smartos_machine" "web" {
 data "smartos_image" "ubuntu" {
   node_name = "gz1"
   name      = "ubuntu-24.04"
-  version   = "20250101"
+  version   = "20260430"
 }
 
 # A bhyve VM: the image goes on the boot disk. Changing ram, vcpus, bootrom,

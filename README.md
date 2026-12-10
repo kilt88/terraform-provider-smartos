@@ -29,7 +29,7 @@ provider "smartos" {
 data "smartos_image" "base" {
   node_name = "gz1"
   name      = "base-64-lts"
-  version   = "24.4.1"
+  version   = "25.4.0"
 }
 
 resource "smartos_machine" "web" {
@@ -67,8 +67,11 @@ names a hypervisor. See
 [Nested virtualization](docs/resources/machine.md#nested-virtualization) and
 [Tested images](docs/resources/machine.md#tested-images).
 
-See [docs/](docs/) for every argument and [examples/](examples/) for zone and
-bhyve configurations. Attribute names follow the PROPERTIES section of
+See [docs/](docs/) for every argument. [examples/](examples/) has ten complete
+configurations, from one zone to a multi-node fleet, explained in two guides:
+[Examples](docs/guides/examples.md) for both CLIs, and
+[OpenTofu-only features](docs/guides/opentofu.md), such as encrypted state and
+a provider per node. Attribute names follow the PROPERTIES section of
 [vmadm(8)](https://smartos.org/man/8/vmadm).
 
 ## Upgrading from the CoolpeopleNetworks provider
@@ -92,6 +95,7 @@ Tools are pinned in `mise.toml` (`mise install`).
 ```sh
 make test        # unit tests, then provider tests under OpenTofu and Terraform
 make test-tofu   # provider tests under OpenTofu only
+make test-examples   # init and validate examples/ under both
 make lint
 make docs        # regenerate docs/ from the schema OpenTofu reports
 ```

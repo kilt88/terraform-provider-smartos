@@ -1,0 +1,95 @@
+---
+page_title: "OpenTofu-only features"
+description: |-
+  State encryption, a provider per node, optional resources and other features of OpenTofu that Terraform does not have, used with SmartOS.
+---
+
+# OpenTofu-only features
+
+The provider works the same in OpenTofu and Terraform, but the OpenTofu language has features Terraform lacks. These are the ones useful with SmartOS, with the version each needs. Checked against OpenTofu 1.13 and Terraform 1.17.
+
+| Feature | OpenTofu | Use here | Example |
+|---|---|---|---|
+| State and plan encryption | 1.7 (1.8 with variables) | VNC passwords and metadata are in the state in plain text | 8, 10 |
+| `.tofu` files | 1.8 | Use OpenTofu features without breaking Terraform | 7 |
+| Variables in `backend` and module `source` | 1.8 | A state file per environment; try out a module version | 10 |
+| `for_each` in `provider` blocks | 1.9 | Nodes with their own user, port or key | 9, 10 |
+| `-exclude` | 1.9 | Keep working while a node is down | 9 |
+| `enabled` in `lifecycle` | 1.11 | An optional zone, without `[0]` everywhere | 10 |
+| Variables in `prevent_destroy` | 1.12 | Protect production but not development | 7, 10 |
+
+Examples 1 to 6, for both CLIs, are in the [Examples](examples.md) guide. All the files are in [examples/](https://github.com/kilt88/terraform-provider-smartos/tree/trunk/examples).
+
+## 7. One directory for both CLIs
+
+OpenTofu reads `database.tofu` in place of `database.tf`, and Terraform ignores `.tofu` files. The rest of the configuration is shared. Here Terraform has to hard-code the protection against destroying the zone, while OpenTofu makes it a variable: `tofu destroy -var protect=false`.
+
+`database.tf`:
+
+{{ codefile "terraform" "examples/07-both-clis/database.tf" }}
+
+`database.tofu`:
+
+{{ codefile "terraform" "examples/07-both-clis/database.tofu" }}
+
+`main.tf`, for both:
+
+{{ codefile "terraform" "examples/07-both-clis/main.tf" }}
+
+The examples below have only `.tofu` files, so Terraform reports "No configuration files" instead of running half of one.
+
+## 8. Encrypted state
+
+`sensitive` only hides a value in the CLI's output. In the state file it is plain text, as are `vnc_password` and `customer_metadata`. With encryption, neither the state nor saved plans can be read without the passphrase:
+
+```shell
+export TF_VAR_state_passphrase='a long passphrase'
+tofu init
+tofu apply
+```
+
+{{ codefile "terraform" "examples/08-opentofu-state-encryption/main.tofu" }}
+
+~> **Losing the passphrase loses the state.** The zones keep running, but have to be imported again.
+
+A wrong passphrase is reported, confusingly, as `Error acquiring the state lock`, with `decryption failed` further down. Nothing is locked: check the passphrase.
+
+This protects the state, not the zone: anyone with root in the global zone can still read its metadata. To encrypt a state that already exists, see [Encrypting existing state](https://opentofu.org/docs/language/state/encryption/).
+
+## 9. A provider for each node
+
+A single `provider` block uses the same user and key for all its hosts. With `for_each` there is one per node, each with its own:
+
+{{ codefile "terraform" "examples/09-opentofu-many-nodes/main.tofu" }}
+
+**While a node is down**, plans fail because its zones cannot be read. Leave it out with `-exclude`. Name the image lookup, which also contacts the node: whatever depends on it, here the zone, is left out too.
+
+```shell
+tofu apply -exclude='data.smartos_image.base["gz2"]'
+```
+
+**To retire a node**, set `active = false` and apply, which destroys its zones, then delete its entry. Deleting the entry first would also delete the provider configuration OpenTofu needs to destroy them.
+
+## 10. A fleet
+
+Everything together: dev and prod from one configuration, with the state of each encrypted in its own file. Production zones are larger, and its database cannot be destroyed by mistake.
+
+```shell
+export TF_VAR_state_passphrase='a long passphrase' TF_VAR_db_password='...'
+
+export TF_VAR_environment=dev TF_DATA_DIR=.terraform-dev
+tofu init
+tofu apply -var monitoring=true
+
+export TF_VAR_environment=prod TF_DATA_DIR=.terraform-prod
+tofu init
+tofu apply
+```
+
+Set `TF_VAR_environment` and `TF_DATA_DIR` together. The data directory remembers which state file is in use, so sharing one between environments makes OpenTofu report that the backend configuration changed. Answer that by fixing the variables, not by migrating the state.
+
+{{ codefile "terraform" "examples/10-opentofu-fleet/main.tofu" }}
+
+Its variables:
+
+{{ codefile "terraform" "examples/10-opentofu-fleet/variables.tofu" }}
