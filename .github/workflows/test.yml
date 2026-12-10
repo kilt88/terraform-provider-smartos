@@ -39,3 +39,4 @@ jobs:
           install_args: go
       - run: mise use -g ${{ matrix.cli == 'tofu' && 'opentofu' || 'terraform' }}@${{ matrix.version }}
       - run: make test-${{ matrix.cli == 'tofu' && 'tofu' || 'terraform' }} ${{ matrix.cli == 'tofu' && 'TOFU' || 'TERRAFORM' }}=$(mise which ${{ matrix.cli }})
+      - run: TF=$(mise which ${{ matrix.cli }}) ./scripts/check-examples.sh

@@ -16,7 +16,7 @@ Looks up an image by name and version among the images installed on a node, then
 data "smartos_image" "base" {
   node_name = "gz1"
   name      = "base-64-lts"
-  version   = "24.4.1"
+  version   = "25.4.0"
 }
 ```
 

@@ -1,0 +1,22 @@
+user              www www;
+worker_processes  1;
+
+events {
+  worker_connections  1024;
+}
+
+http {
+  upstream web {
+%{ for ip in backends ~}
+    server ${ip}:80;
+%{ endfor ~}
+  }
+
+  server {
+    listen 80;
+
+    location / {
+      proxy_pass http://web;
+    }
+  }
+}
