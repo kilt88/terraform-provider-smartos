@@ -38,7 +38,7 @@ variable "ssh_public_key_file" {
 }
 
 variable "hostname" {
-  description = "Short hostname for the guest; its FQDN is hostname.dns_domain."
+  description = "Hostname of the guest."
   type        = string
   default     = "db"
 }
