@@ -18,7 +18,7 @@ tofu apply
 
 ## 1. A first zone
 
-The least you need: a provider, an image and a zone. `node_name` is a key of the provider's `hosts`. The image is imported onto the node if it is not installed.
+The least you need: a provider, an image and a zone. `node_name` is a key of the provider's `hosts`. The image is imported onto the node if it is not installed. The zone is given a `hostname` and `dns_domain`, which together are its fully-qualified name (`hello.example.com`).
 
 ```terraform
 # One native zone, with nothing but the essentials.
@@ -42,6 +42,8 @@ data "smartos_image" "base" {
 resource "smartos_machine" "hello" {
   node_name           = "gz1"
   alias               = "hello"
+  hostname            = "hello"
+  dns_domain          = "example.com" # FQDN: hello.example.com
   brand               = "joyent"
   image_uuid          = data.smartos_image.base.id
   max_physical_memory = 512 # MiB
@@ -148,7 +150,7 @@ output "ssh" {
 
 ## 3. A bhyve VM
 
-A Debian VM with a second disk for data. To grow it, raise `data_disk_gib` and apply: the provider stops the VM, grows the disk and starts it, and the `user-script` grows the filesystem. `flexible_disk_size` leaves room for that. See [Changing a VM](../resources/machine.md#changing-a-vm) for what is changed in place and what is replaced.
+A Debian VM with a second disk for data. To grow it, raise `data_disk_gib` and apply: the provider stops the VM, grows the disk and starts it, and the `user-script` grows the filesystem. `flexible_disk_size` leaves room for that. It also sets `hostname` and `dns_domain`: a native zone takes these at creation, while an HVM applies them from its image's SmartOS metadata on its next boot, see [Hostname and domain](../resources/machine.md#hostname-and-domain). See [Changing a VM](../resources/machine.md#changing-a-vm) for what is changed in place and what is replaced.
 
 ```terraform
 # A Debian VM under bhyve with a separate data disk.
@@ -191,6 +193,11 @@ resource "smartos_machine" "db" {
   ram       = 1024 # MiB; changing ram or vcpus reboots the VM
   vcpus     = 2
   resolvers = var.resolvers
+
+  # FQDN inside the guest; a bhyve image applies these from SmartOS
+  # metadata on its next boot, where a native zone takes them at creation.
+  hostname   = var.hostname
+  dns_domain = var.dns_domain
 
   # Space for the disks, plus 4 GiB for snapshots. vmadm cannot add or grow a
   # disk without it.

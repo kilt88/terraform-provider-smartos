@@ -18,7 +18,7 @@ tofu apply
 
 ## 1. A first zone
 
-The least you need: a provider, an image and a zone. `node_name` is a key of the provider's `hosts`. The image is imported onto the node if it is not installed.
+The least you need: a provider, an image and a zone. `node_name` is a key of the provider's `hosts`. The image is imported onto the node if it is not installed. The zone is given a `hostname` and `dns_domain`, which together are its fully-qualified name (`hello.example.com`).
 
 {{ codefile "terraform" "examples/01-first-zone/main.tf" }}
 
@@ -30,7 +30,7 @@ A zone you can log in to, running nginx. Native images do not install SSH keys f
 
 ## 3. A bhyve VM
 
-A Debian VM with a second disk for data. To grow it, raise `data_disk_gib` and apply: the provider stops the VM, grows the disk and starts it, and the `user-script` grows the filesystem. `flexible_disk_size` leaves room for that. See [Changing a VM](../resources/machine.md#changing-a-vm) for what is changed in place and what is replaced.
+A Debian VM with a second disk for data. To grow it, raise `data_disk_gib` and apply: the provider stops the VM, grows the disk and starts it, and the `user-script` grows the filesystem. `flexible_disk_size` leaves room for that. It also sets `hostname` and `dns_domain`: a native zone takes these at creation, while an HVM applies them from its image's SmartOS metadata on its next boot, see [Hostname and domain](../resources/machine.md#hostname-and-domain). See [Changing a VM](../resources/machine.md#changing-a-vm) for what is changed in place and what is replaced.
 
 {{ codefile "terraform" "examples/03-bhyve-vm/main.tf" }}
 

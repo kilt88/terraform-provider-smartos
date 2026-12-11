@@ -39,6 +39,11 @@ resource "smartos_machine" "db" {
   vcpus     = 2
   resolvers = var.resolvers
 
+  # FQDN inside the guest; a bhyve image applies these from SmartOS
+  # metadata on its next boot, where a native zone takes them at creation.
+  hostname   = var.hostname
+  dns_domain = var.dns_domain
+
   # Space for the disks, plus 4 GiB for snapshots. vmadm cannot add or grow a
   # disk without it.
   flexible_disk_size = local.boot_mib + local.data_mib + 4096

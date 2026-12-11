@@ -36,3 +36,15 @@ variable "ssh_public_key_file" {
   type        = string
   default     = "~/.ssh/id_ed25519.pub"
 }
+
+variable "hostname" {
+  description = "Short hostname for the guest; its FQDN is hostname.dns_domain."
+  type        = string
+  default     = "db"
+}
+
+variable "dns_domain" {
+  description = "DNS search domain for the guest."
+  type        = string
+  default     = "example.com"
+}
