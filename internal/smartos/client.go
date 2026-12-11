@@ -35,6 +35,13 @@ type Image struct {
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+// NamePattern matches host and domain names: letters, digits and hyphens, in
+// labels separated by dots.
+var NamePattern = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
+
+// ValidDomain reports whether s is a domain name.
+func ValidDomain(s string) bool { return len(s) <= 253 && NamePattern.MatchString(s) }
+
 // ValidUUID reports whether s is a lower-case UUID as vmadm prints them.
 func ValidUUID(s string) bool { return uuidPattern.MatchString(s) }
 
@@ -120,6 +127,30 @@ func (c *Client) CreateMachine(ctx context.Context, node string, m Machine) (str
 	if m.UUID == "" {
 		m.UUID = uuid.NewString()
 	}
+
+	// vmadm drops the dns_domain of an HVM, so it is added to the zone with
+	// zonecfg: create the VM without starting it, since cloud-init reads the
+	// domain on first boot.
+	var domain string
+	start := false
+	if (m.Brand == "bhyve" || m.Brand == "kvm") && m.DNSDomain != nil {
+		domain, m.DNSDomain = *m.DNSDomain, nil
+		if !ValidDomain(domain) {
+			return "", fmt.Errorf("invalid dns_domain %q", domain)
+		}
+		if img := bootImage(m.Disks); img != "" {
+			man, err := c.installedManifest(ctx, node, img)
+			if err != nil {
+				return "", err
+			}
+			if man.Tags[noCloudTag] == "nocloud" {
+				return "", errNoCloudDomain
+			}
+		}
+		start = m.Autoboot == nil || *m.Autoboot
+		no := false
+		m.Autoboot = &no
+	}
 	payload, err := json.Marshal(m)
 	if err != nil {
 		return "", err
@@ -130,7 +161,50 @@ func (c *Client) CreateMachine(ctx context.Context, node string, m Machine) (str
 		}
 		return "", fmt.Errorf("vmadm create: %w", err)
 	}
+	if domain != "" {
+		if err := c.setHVMDomain(ctx, node, m.UUID, domain, false); err != nil {
+			return m.UUID, err
+		}
+	}
+	if start {
+		if _, err := c.run(ctx, node, "vmadm start "+m.UUID, nil); err != nil {
+			return m.UUID, fmt.Errorf("vmadm start: %w", err)
+		}
+		yes := true
+		if err := c.UpdateMachine(ctx, node, m.UUID, MachineUpdate{Autoboot: &yes}); err != nil {
+			return m.UUID, err
+		}
+	}
 	return m.UUID, nil
+}
+
+// noCloudTag is the image tag naming the cloud-init datasource.
+const noCloudTag = "org.smartos:cloudinit_datasource"
+
+var errNoCloudDomain = errors.New("dns_domain does not work with images for cloud-init's NoCloud datasource, such as this one: " +
+	"SmartOS gives them a network configuration without a search domain. " +
+	"Remove dns_domain, or set the search domain in customer_metadata[\"cloud-init:network-config\"]")
+
+// setHVMDomain sets the dns-domain attribute of an HVM's zone, which vmadm
+// reports as dns_domain and the metadata agent serves to the guest as
+// sdc:dns_domain, although vmadm itself only sets it for zones. replace says
+// the attribute exists already.
+func (c *Client) setHVMDomain(ctx context.Context, node, id, domain string, replace bool) error {
+	if !ValidUUID(id) {
+		return fmt.Errorf("invalid VM UUID %q", id)
+	}
+	if !ValidDomain(domain) {
+		return fmt.Errorf("invalid dns_domain %q", domain)
+	}
+	script := "add attr; set name=dns-domain; set type=string; "
+	if replace {
+		script = "select attr name=dns-domain; "
+	}
+	script += `set value="` + domain + `"; end`
+	if _, err := c.run(ctx, node, "zonecfg -z "+id+" "+shellQuote(script), nil); err != nil {
+		return fmt.Errorf("setting dns_domain: zonecfg: %w", err)
+	}
+	return nil
 }
 
 // randomMAC returns a random locally administered unicast MAC address, the
@@ -234,6 +308,8 @@ func (e *RestartError) Unwrap() error { return e.Err }
 //   - NIC changes on any brand, and an HVM's memory, CPUs, bootrom,
 //     bhyve_extra_opts and VNC: a running VM is rebooted.
 //
+// An HVM's dns_domain is set with zonecfg (see setHVMDomain).
+//
 // New NICs get a MAC, and on an HVM a model, as in CreateMachine; new HVM
 // disks get a model.
 func (c *Client) ApplyUpdate(ctx context.Context, node string, m *Machine, u MachineUpdate) (bool, error) {
@@ -272,6 +348,16 @@ func (c *Client) ApplyUpdate(ctx context.Context, node string, m *Machine, u Mac
 				return false, err
 			}
 		}
+	}
+
+	if hvm && u.DNSDomain != nil {
+		if path, _ := m.InternalMetadata[NoCloudPathKey].(string); path != "" {
+			return false, errNoCloudDomain
+		}
+		if err := c.setHVMDomain(ctx, node, m.UUID, *u.DNSDomain, m.DNSDomain != nil); err != nil {
+			return false, err
+		}
+		u.DNSDomain = nil
 	}
 
 	if !u.ChangesDisks() {

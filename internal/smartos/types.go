@@ -19,7 +19,9 @@ type Machine struct {
 	CPUCap            *int64            `json:"cpu_cap,omitempty"`
 	CustomerMetadata  map[string]string `json:"customer_metadata,omitempty"`
 	Disks             []Disk            `json:"disks,omitempty"`
+	DNSDomain         *string           `json:"dns_domain,omitempty"`
 	FlexibleDiskSize  *int64            `json:"flexible_disk_size,omitempty"`
+	Hostname          *string           `json:"hostname,omitempty"`
 	ImageUUID         *string           `json:"image_uuid,omitempty"`
 	InternalMetadata  map[string]any    `json:"internal_metadata,omitempty"`
 	KernelVersion     *string           `json:"kernel_version,omitempty"`
@@ -49,7 +51,9 @@ type MachineUpdate struct {
 	BhyveExtraOpts         *string           `json:"bhyve_extra_opts,omitempty"`
 	Bootrom                *string           `json:"bootrom,omitempty"`
 	CPUCap                 *int64            `json:"cpu_cap,omitempty"`
+	DNSDomain              *string           `json:"dns_domain,omitempty"`
 	FlexibleDiskSize       *int64            `json:"flexible_disk_size,omitempty"`
+	Hostname               *string           `json:"hostname,omitempty"`
 	MaintainResolvers      *bool             `json:"maintain_resolvers,omitempty"`
 	MaxPhysicalMemory      *int64            `json:"max_physical_memory,omitempty"`
 	Quota                  *int64            `json:"quota,omitempty"`
@@ -107,7 +111,7 @@ const (
 // IsEmpty reports whether the update would change nothing.
 func (u MachineUpdate) IsEmpty() bool {
 	return u.Alias == nil && u.Autoboot == nil && u.BhyveExtraOpts == nil &&
-		u.Bootrom == nil && u.CPUCap == nil && u.FlexibleDiskSize == nil &&
+		u.Bootrom == nil && u.CPUCap == nil && u.DNSDomain == nil && u.Hostname == nil && u.FlexibleDiskSize == nil &&
 		u.MaintainResolvers == nil && u.MaxPhysicalMemory == nil &&
 		u.Quota == nil && u.RAM == nil && u.Resolvers == nil && u.VCPUs == nil &&
 		u.VNCPassword == nil && u.VNCPort == nil &&

@@ -165,7 +165,9 @@ func (p machineModel) toMachine(ctx context.Context) (smartos.Machine, diag.Diag
 		Bootrom:           strPtr(p.Bootrom),
 		Brand:             p.Brand.ValueString(),
 		CPUCap:            int64Ptr(p.CPUCap),
+		DNSDomain:         strPtr(p.DNSDomain),
 		FlexibleDiskSize:  int64Ptr(p.FlexibleDiskSize),
+		Hostname:          strPtr(p.Hostname),
 		ImageUUID:         strPtr(p.ImageUUID),
 		KernelVersion:     strPtr(p.KernelVersion),
 		MaintainResolvers: boolPtr(p.MaintainResolvers),
@@ -289,6 +291,8 @@ func (p *machineModel) merge(ctx context.Context, mode mergeMode, node string, m
 	p.Brand = pick(mode, p.Brand, nonEmpty(m.Brand))
 	p.CPUCap = pick(mode, p.CPUCap, int64Value(m.CPUCap))
 	p.CustomerMetadata = pick(mode, p.CustomerMetadata, stringMap(customer))
+	p.DNSDomain = pick(mode, p.DNSDomain, strValue(m.DNSDomain))
+	p.Hostname = pick(mode, p.Hostname, strValue(m.Hostname))
 	p.ImageUUID = pick(mode, p.ImageUUID, strValue(m.ImageUUID))
 	p.KernelVersion = pick(mode, p.KernelVersion, strValue(m.KernelVersion))
 	p.MaintainResolvers = pick(mode, p.MaintainResolvers, boolValue(m.MaintainResolvers))

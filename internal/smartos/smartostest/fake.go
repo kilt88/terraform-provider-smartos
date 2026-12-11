@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -148,6 +149,9 @@ func (r *Runner) Run(_ context.Context, nodeName, cmd string, stdin []byte) ([]b
 	if len(args) < 2 {
 		return fail(cmd, "fake: unsupported command")
 	}
+	if args[0] == "zonecfg" {
+		return zonecfg(node, cmd)
+	}
 
 	switch args[0] + " " + args[1] {
 	case "vmadm create":
@@ -274,9 +278,18 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 	}
 	setDefault(vm, "autoboot", true)
 	setDefault(vm, "customer_metadata", map[string]any{})
+	// Like vmadm: dns_domain is local by default, and dropped on an HVM.
+	if vm["brand"] == "bhyve" || vm["brand"] == "kvm" {
+		delete(vm, "dns_domain")
+	} else {
+		setDefault(vm, "dns_domain", "local")
+	}
 	setDefault(vm, "quota", 10.0)
-	vm["state"] = "running"
 	hvm := vm["brand"] == "bhyve" || vm["brand"] == "kvm"
+	vm["state"] = "running"
+	if hvm && vm["autoboot"] == false {
+		vm["state"] = "stopped"
+	}
 	if mem, ok := vm["ram"].(float64); ok {
 		if hvm {
 			setDefault(vm, "max_physical_memory", mem+hvmOverhead)
@@ -359,6 +372,25 @@ func (r *Runner) create(node *Node, cmd string, stdin []byte) ([]byte, []byte, e
 	return nil, []byte("Successfully created VM " + id + "\n"), nil
 }
 
+var zonecfgDomain = regexp.MustCompile(`^zonecfg -z (\S+) '(add attr; set name=dns-domain; set type=string|select attr name=dns-domain); set value="([^"]*)"; end'$`)
+
+// zonecfg adds or changes the dns-domain attribute, and nothing else.
+func zonecfg(node *Node, cmd string) ([]byte, []byte, error) {
+	m := zonecfgDomain.FindStringSubmatch(cmd)
+	if m == nil {
+		return fail(cmd, "fake: unsupported zonecfg command")
+	}
+	vm := node.VMs[m[1]]
+	if vm == nil {
+		return fail(cmd, m[1]+": No such zone configured")
+	}
+	if _, has := vm["dns_domain"]; has == strings.HasPrefix(m[2], "add") {
+		return fail(cmd, "fake: attr dns-domain exists already, or does not exist")
+	}
+	vm["dns_domain"] = m[3]
+	return nil, nil, nil
+}
+
 func update(node *Node, id string, vm map[string]any, cmd string, stdin []byte) ([]byte, []byte, error) {
 	var u map[string]any
 	if err := json.Unmarshal(stdin, &u); err != nil {
@@ -386,6 +418,11 @@ func update(node *Node, id string, vm map[string]any, cmd string, stdin []byte) 
 				delete(md, mk.(string))
 			}
 		case "add_nics", "update_nics", "remove_nics", "add_disks", "update_disks", "remove_disks":
+		case "dns_domain":
+			// Like vmadm: ignored on an HVM.
+			if vm["brand"] != "bhyve" && vm["brand"] != "kvm" {
+				vm[k] = v
+			}
 		default:
 			vm[k] = v
 		}
