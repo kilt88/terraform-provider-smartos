@@ -206,15 +206,17 @@ data "smartos_image" "base" {
 func accZoneConfig(alias, ip string, quota int, metadata string) string {
 	return accProviderBlock() + fmt.Sprintf(`
 resource "smartos_machine" "zone" {
-  node_name           = %q
-  alias               = %q
+  node_name           = %[1]q
+  alias               = %[2]q
   brand               = "joyent"
-  image_uuid          = %q
+  image_uuid          = %[3]q
   max_physical_memory = 256
-  quota               = %d
+  quota               = %[4]d
   cpu_cap             = 100
-  customer_metadata   = { %s }
-  nics                = [%s]
+  hostname            = "%[2]s-host"
+  dns_domain          = "acc.example"
+  customer_metadata   = { %[5]s }
+  nics                = [%[6]s]
 }
 `, accNode, alias, accEnv("SMARTOS_ACC_ZONE_IMAGE", "b933df4b-b8f4-4bef-ad1e-236a20304496"), quota, metadata, accNIC(ip))
 }
@@ -260,6 +262,9 @@ func TestAccMachineZone(t *testing.T) {
 					m, err := c.GetMachine(context.Background(), accNode, id)
 					if err != nil {
 						return err
+					}
+					if m.Hostname == nil || *m.Hostname != alias+"-2-host" || m.DNSDomain == nil || *m.DNSDomain != "acc.example" {
+						return fmt.Errorf("hostname %v, dns_domain %v", m.Hostname, m.DNSDomain)
 					}
 					if *m.Alias != alias+"-2" || *m.Quota != 6 || m.CustomerMetadata["env"] != "acc" || m.CustomerMetadata["role"] != "" {
 						return fmt.Errorf("VM not updated: alias %s, quota %d, metadata %v", *m.Alias, *m.Quota, m.CustomerMetadata)
@@ -369,6 +374,7 @@ resource "smartos_machine" "hvm" {
   node_name = %q
   alias     = %q
   brand     = "bhyve"
+  dns_domain = "acc.example"
   ram       = %d
   vcpus     = %d
   disks = [
@@ -441,6 +447,9 @@ func TestAccMachineBhyve(t *testing.T) {
 						return err
 					}
 					booted = m.BootTimestamp
+					if m.DNSDomain == nil || *m.DNSDomain != "acc.example" || m.Autoboot == nil || !*m.Autoboot {
+						return fmt.Errorf("dns_domain %v, autoboot %v", m.DNSDomain, m.Autoboot)
+					}
 					if m.State != "running" || *m.BhyveExtraOpts != "-w" || *m.VNCPort != 5909 || *m.VNCPassword != "accpass1" || *m.FlexibleDiskSize != 12288 {
 						return fmt.Errorf("created as %+v", m)
 					}

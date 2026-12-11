@@ -55,7 +55,9 @@ type machineModel struct {
 	CustomerMetadata  types.Map    `tfsdk:"customer_metadata"`
 	Metadata          types.Map    `tfsdk:"metadata"`
 	Disks             types.List   `tfsdk:"disks"`
+	DNSDomain         types.String `tfsdk:"dns_domain"`
 	FlexibleDiskSize  types.Int64  `tfsdk:"flexible_disk_size"`
+	Hostname          types.String `tfsdk:"hostname"`
 	ImageUUID         types.String `tfsdk:"image_uuid"`
 	KernelVersion     types.String `tfsdk:"kernel_version"`
 	MaintainResolvers types.Bool   `tfsdk:"maintain_resolvers"`
@@ -150,6 +152,23 @@ func (r *machineResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Computed:    true,
 				Description: "customer_metadata keys starting with \"" + smartos.TerraformMetadataPrefix +
 					"\", with that prefix removed. A guest can publish values here with mdata-put.",
+			},
+			"hostname": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "Hostname the VM is created with. vmadm's default is the UUID. " +
+					"It can be changed in place: an HVM whose image uses SmartOS metadata normally applies it when it next restarts, a zone keeps its old name.",
+				Validators:    []validator.String{stringvalidator.LengthAtMost(63), stringvalidator.RegexMatches(smartos.NamePattern, hostnameRule)},
+				PlanModifiers: keepString(),
+			},
+			"dns_domain": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "DNS search domain. vmadm's default is \"local\" for a zone and none for an HVM, where cloud-init in the guest must apply it " +
+					"(images for cloud-init's NoCloud datasource are not supported). " +
+					"It can be changed in place: an lx zone or HVM normally applies it when it next restarts, a joyent zone keeps the one it was created with.",
+				Validators:    []validator.String{stringvalidator.LengthAtMost(253), stringvalidator.RegexMatches(smartos.NamePattern, hostnameRule)},
+				PlanModifiers: keepString(),
 			},
 			"image_uuid": schema.StringAttribute{
 				Optional:      true,
@@ -413,6 +432,39 @@ func (r *machineResource) Update(ctx context.Context, req resource.UpdateRequest
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
+// vmadm checks neither name, and writes both unquoted to a file that a zone
+// sources as a script.
+const hostnameRule = "must be letters, digits and hyphens, in labels of at most 63 characters separated by dots"
+
+// warnNames warns that a changed hostname or dns_domain is saved by vmadm but
+// not (or not yet) used by the guest. A VM that is replaced gets both.
+func warnNames(plan, state machineModel, resp *resource.ModifyPlanResponse) {
+	if len(resp.RequiresReplace) > 0 || !plan.NodeName.Equal(state.NodeName) || !plan.SerialCode.Equal(state.SerialCode) ||
+		!plan.Brand.Equal(state.Brand) || !plan.ImageUUID.Equal(state.ImageUUID) || !plan.KernelVersion.Equal(state.KernelVersion) {
+		return
+	}
+	hvm := isHVM(plan.Brand.ValueString())
+	const restart = "SmartOS saves the new value, but this change does not restart the VM. "
+	if setStr(plan.Hostname, state.Hostname) != nil {
+		detail := "SmartOS saves the new hostname, but a zone normally takes its name only when it is created, so this one keeps its " +
+			"old name, even after a restart. Rename it inside the zone too, or replace it (with -replace), which destroys its data."
+		if hvm {
+			detail = restart + "Images that use SmartOS metadata through cloud-init normally apply a new hostname when they next restart; other guests may not."
+		}
+		resp.Diagnostics.AddAttributeWarning(path.Root("hostname"), "The guest does not use the new hostname yet", detail)
+	}
+	if setStr(plan.DNSDomain, state.DNSDomain) != nil {
+		detail := "A joyent zone uses the dns_domain it was created with, even after a restart: edit /etc/resolv.conf in the zone too."
+		switch {
+		case hvm:
+			detail = restart + "Images that use SmartOS metadata through cloud-init normally apply a new dns_domain when they next restart; other guests may not."
+		case plan.Brand.ValueString() == "lx":
+			detail = restart + "An lx zone normally applies a new dns_domain when it next restarts."
+		}
+		resp.Diagnostics.AddAttributeWarning(path.Root("dns_domain"), "The guest does not use the new dns_domain yet", detail)
+	}
+}
+
 func isHVM(brand string) bool { return brand == "bhyve" || brand == "kvm" }
 
 // ModifyPlan marks max_physical_memory unknown when ram changes, since
@@ -442,6 +494,7 @@ func (r *machineResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	}
 	planNICs(ctx, config, state, resp)
 	planDisks(ctx, plan, state, resp)
+	warnNames(plan, state, resp)
 }
 
 // warnNestedHVM warns before creating an HVM on a node that is itself a VM.
@@ -553,6 +606,8 @@ func updateFor(ctx context.Context, plan, state machineModel) (smartos.MachineUp
 	if changed(plan.CPUCap, state.CPUCap, plan.CPUCap.Equal(state.CPUCap)) {
 		u.CPUCap = int64Ptr(plan.CPUCap)
 	}
+	u.Hostname = setStr(plan.Hostname, state.Hostname)
+	u.DNSDomain = setStr(plan.DNSDomain, state.DNSDomain)
 	if changed(plan.MaintainResolvers, state.MaintainResolvers, plan.MaintainResolvers.Equal(state.MaintainResolvers)) {
 		u.MaintainResolvers = boolPtr(plan.MaintainResolvers)
 	}
