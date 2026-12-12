@@ -75,6 +75,8 @@ data "smartos_image" "ubuntu" {
 resource "smartos_machine" "ubuntu" {
   node_name          = "gz1"
   alias              = "ubuntu"
+  hostname           = "ubuntu"
+  dns_domain         = "example.com"
   brand              = "bhyve"
   ram                = 2048
   vcpus              = 2

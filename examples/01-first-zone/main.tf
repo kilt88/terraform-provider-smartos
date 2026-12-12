@@ -19,6 +19,8 @@ data "smartos_image" "base" {
 resource "smartos_machine" "hello" {
   node_name           = "gz1"
   alias               = "hello"
+  hostname            = "hello"
+  dns_domain          = "example.com" # FQDN: hello.example.com
   brand               = "joyent"
   image_uuid          = data.smartos_image.base.id
   max_physical_memory = 512 # MiB
