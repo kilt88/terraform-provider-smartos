@@ -55,11 +55,45 @@ What the guest makes of a change is up to the guest. On the bare-metal test node
 | New HVM | Passed as metadata for cloud-init to set | Passed as metadata for cloud-init to set; not for [NoCloud images](#nocloud-images) |
 | Changed later, `joyent` | Guest unchanged | Guest unchanged |
 | Changed later, `lx` | Guest unchanged | Used from the next restart |
-| Changed later, HVM | Used from the next restart | Used from the next restart |
+| Changed later, HVM | Depends on the image, from the next restart at the earliest (see below) | Depends on the image (see below) |
 
-The exception tested is the Void Linux lx zone: it shows a new hostname only at the second start after it is set, and does not use `dns_domain`.
+### Tested zone images
 
-The HVM rows were tested with images that use SmartOS metadata: Ubuntu 24.04 and Debian 13 on bhyve, Ubuntu 24.04 and Debian 12 on KVM. vmadm itself does not accept `dns_domain` for an HVM, so the provider sets it on the zone with `zonecfg`: such a VM is created stopped, then started.
+Each zone was created with a `hostname` and `dns_domain`, then both were changed and the zone was stopped and started. After each step the zone was logged into from the global zone to read its hostname (`uname -n`) and the `search` line of `/etc/resolv.conf`.
+
+| Image | Brand | When created | After a change and a restart |
+|---|---|---|---|
+| `base-64-lts` 25.4.0, `base-64` 20.3.0, `base-64-trunk`, `pkgbuild-lts` | `joyent` | Hostname and domain | Old hostname and domain |
+| `minimal-64-lts`, `minimal-64-trunk` | `joyent-minimal` | Hostname and domain | Old hostname and domain |
+| `ubuntu-18.04`, `ubuntu-20.04`, `ubuntu-22.04`, `ubuntu-24.04`, `debian-10`, `debian-11`, `debian-12`, `almalinux-8.10`, `almalinux-9.5`, `rocky-8.10`, `rocky-9.5`, `centos-stream-8` | `lx` | Hostname and domain | Old hostname; new domain |
+| `centos-9`, `centos-stream-9` | `lx` | Domain; the hostname shows only from the second start | Old hostname; new domain |
+| `centos-7`, `debian-9`, `ubuntu-16.04` | `lx` | Domain; the UUID stays the hostname | New domain |
+| `void` | `lx` | Neither; the hostname shows only from the second start | Old hostname; no domain |
+| `alpine-3.21.3` | `lx` | Hostname; no domain | Old hostname; no domain |
+
+
+vmadm itself does not accept `dns_domain` for an HVM, so the provider sets it on the zone with `zonecfg`: such a VM is created stopped, then started. Images for cloud-init's NoCloud datasource do not read it, so `dns_domain` fails with an error for them.
+
+### Tested HVM images
+
+Each VM was created with a `hostname` and `dns_domain`, then both were changed and the VM was rebooted. After each step the guest was logged into to read its hostname and the `search` line of `/etc/resolv.conf` (and `resolvectl domain` where systemd-resolved runs). On a bare-metal node (Dell PowerEdge R710, Intel Xeon X5670) unless noted; "both" means `bhyve` and `kvm`.
+
+| Image | Brand | When created | After a change and a reboot |
+|---|---|---|---|
+| `ubuntu-20.04`, `ubuntu-22.04`, `ubuntu-24.04`, `ubuntu-26.04` | both | Hostname and domain | New hostname and domain |
+| `debian-11`, `debian-12` | both | Hostname and domain | New hostname and domain |
+| `debian-13` 20260414 (uefi) | `bhyve` | Hostname and domain | New hostname and domain |
+| `rocky-8`, `almalinux-8`, `oraclelinux-8` | both | Hostname and domain | New hostname; the new domain is added after the old one |
+| `rocky-9`, `almalinux-9`, `oraclelinux-9` | `bhyve` | Hostname and domain | New hostname; the new domain is added after the old one |
+| `centos-7`, `centos-8`, `debian-10`, `ubuntu-certified-16.04`, `ubuntu-certified-18.04` | both | Hostname and domain | New hostname; old domain |
+| `fedora-25` | `kvm` | Hostname; no domain | New hostname |
+| `freebsd-12`, `openbsd-6` | `kvm` | Hostname; no domain | Old hostname |
+| `debian-13.3-nocloud` | `bhyve` | Hostname (`dns_domain` not supported) | New hostname |
+| `alpine-3.23-nocloud` | `bhyve` | Hostname (`dns_domain` not supported) | New hostname |
+| `freebsd-15.0-nocloud` | `bhyve` | Hostname (`dns_domain` not supported) | Old hostname |
+| `debian-12`, `ubuntu-24.04` | both, on a nested node | Hostname and domain | New hostname and domain |
+
+Did not boot under `kvm`: `rocky-9`, `almalinux-9` and `oraclelinux-9`, whose kernels need an x86-64-v2 CPU while SmartOS starts KVM guests with QEMU's `qemu64` CPU model, and `debian-13` 20260121, which hung with no console output.
 
 Removing either from the configuration leaves its value as it is.
 
@@ -125,9 +159,9 @@ bhyve passes the host CPU's features through to the guest, so a guest built for 
 
 When SmartOS runs under another hypervisor (QEMU/KVM, VMware, VirtualBox, Hyper-V, Xen and so on), every `bhyve` or `kvm` VM it starts runs nested. On a nested test node (SmartOS under QEMU/KVM on AMD):
 
-- Ubuntu 24.04, Debian 13, Rocky Linux 10 and Oracle Linux 10 hung early in boot, before the network came up.
+- Ubuntu 24.04, Debian 13, Rocky Linux 10 and Oracle Linux 10 hung early in boot, before the network came up. Ubuntu 24.04 (20260430) booted in a later test, under both `bhyve` and `kvm`.
 - Every image that requires the `uefi` bootrom stopped in firmware: bhyve logged `Failed to emulate instruction sequence` and the VM went to `stopped`. This hit the NoCloud images (Alpine, Talos, Debian 13.3) and the non-NoCloud `debian-13` 20260414 alike, so the cause is UEFI, not NoCloud.
-- Only Debian 12 booted.
+- Debian 12 booted every time.
 
 A hung VM stays `running` but never answers, and `remote-exec` provisioners time out. This is not caused by the provider or vmadm: a VM created with plain `vmadm` hangs the same way. Bare-metal SmartOS is not affected: on bare metal, Ubuntu 24.04 and the uefi Debian 13 and NoCloud images boot normally (see Tested images). Zones (`joyent`, `joyent-minimal`, `lx`) are not affected either.
 

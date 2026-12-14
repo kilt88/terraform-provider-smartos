@@ -39,8 +39,8 @@ resource "smartos_machine" "db" {
   vcpus     = 2
   resolvers = var.resolvers
 
-  # FQDN inside the guest; a bhyve image applies these from SmartOS
-  # metadata on its next boot, where a native zone takes them at creation.
+  # cloud-init applies these at first boot, from SmartOS metadata. NoCloud
+  # images (alpine-*-nocloud and the like) do not support dns_domain.
   hostname   = var.hostname
   dns_domain = var.dns_domain
 

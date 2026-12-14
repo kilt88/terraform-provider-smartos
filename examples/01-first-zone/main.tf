@@ -20,7 +20,7 @@ resource "smartos_machine" "hello" {
   node_name           = "gz1"
   alias               = "hello"
   hostname            = "hello"
-  dns_domain          = "example.com" # FQDN: hello.example.com
+  dns_domain          = "example.com" # search domain in /etc/resolv.conf
   brand               = "joyent"
   image_uuid          = data.smartos_image.base.id
   max_physical_memory = 512 # MiB
