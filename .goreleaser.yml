@@ -1,6 +1,7 @@
-# Release layout expected by both registry.terraform.io and
-# registry.opentofu.org: zips per platform, a SHA256SUMS file signed with GPG,
-# and the registry manifest declaring protocol 6.
+# GitHub releases only: a zip per platform, named so it can go straight into
+# a Terraform or OpenTofu local mirror, and a SHA256SUMS file. The registry
+# manifest is attached too, so that registering later only needs signing
+# added back.
 version: 2
 before:
   hooks:
@@ -35,19 +36,13 @@ checksum:
       name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
   name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
   algorithm: sha256
-signs:
-  - artifacts: checksum
-    args:
-      - "--batch"
-      - "--local-user"
-      - "{{ .Env.GPG_FINGERPRINT }}"
-      - "--output"
-      - "${signature}"
-      - "--detach-sign"
-      - "${artifact}"
 release:
+  # Published by hand after checking it. A draft with the same tag is replaced.
+  draft: true
+  replace_existing_draft: true
   extra_files:
     - glob: terraform-registry-manifest.json
       name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
 changelog:
-  disable: true
+  # GitHub's generated notes: the pull requests merged since the last release.
+  use: github-native

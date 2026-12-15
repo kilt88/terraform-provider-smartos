@@ -3,6 +3,7 @@ on:
   push:
     branches: [trunk]
   pull_request:
+  workflow_call: # release.yml runs these before publishing
 permissions:
   contents: read
 jobs:
