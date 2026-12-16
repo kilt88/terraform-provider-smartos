@@ -1,11 +1,12 @@
 # GitHub releases only: a zip per platform, named so it can go straight into
-# a Terraform or OpenTofu local mirror, and a SHA256SUMS file. The registry
-# manifest is attached too, so that registering later only needs signing
-# added back.
+# a Terraform or OpenTofu local mirror, a _docs zip with the README, docs/ and
+# examples/ for reading offline, and a SHA256SUMS file. The registry manifest
+# is attached too, so that registering later only needs signing added back.
 version: 2
 before:
   hooks:
     - go mod tidy
+    - ./scripts/release-readme.sh {{ .Tag }}
 builds:
   - env:
       - CGO_ENABLED=0
@@ -28,8 +29,25 @@ builds:
         goarch: arm64
     binary: "{{ .ProjectName }}_v{{ .Version }}"
 archives:
-  - formats: [zip]
+  - id: provider
+    formats: [zip]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      # The README with its docs/ and examples/ links pointed at GitHub.
+      - src: .release/README.md
+        strip_parent: true
+  # No binary: the docs, readable offline. Its links between files work as is.
+  - id: docs
+    meta: true
+    formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_docs"
+    wrap_in_directory: true
+    files:
+      - LICENSE
+      - README.md
+      - docs/**
+      - examples/**
 checksum:
   extra_files:
     - glob: terraform-registry-manifest.json
@@ -40,6 +58,8 @@ release:
   # Published by hand after checking it. A draft with the same tag is replaced.
   draft: true
   replace_existing_draft: true
+  header: |
+    Documentation for this release: [README](https://github.com/kilt88/terraform-provider-smartos/blob/{{ .Tag }}/README.md), [docs](https://github.com/kilt88/terraform-provider-smartos/tree/{{ .Tag }}/docs) and [examples](https://github.com/kilt88/terraform-provider-smartos/tree/{{ .Tag }}/examples). The same files are in `{{ .ProjectName }}_{{ .Version }}_docs.zip` below, to read offline. Installing: see the README.
   extra_files:
     - glob: terraform-registry-manifest.json
       name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
