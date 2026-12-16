@@ -10,16 +10,16 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
       - run: make lint
       - name: docs are up to date
         run: make docs && git diff --exit-code docs
   unit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
       - run: make test-unit
   # The provider tests under each supported CLI. Lowest versions are the
   # documented minimums.
@@ -34,8 +34,8 @@ jobs:
           - { cli: terraform, version: "1.5" }
           - { cli: terraform, version: "1.17" }
     steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
         with:
           install_args: go
       # mise.toml pins another version, so ask for this one by name, and check
