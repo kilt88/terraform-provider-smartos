@@ -3,6 +3,9 @@
 terraform-provider-smartos
 bin
 
+# goreleaser output
+/dist/
+
 # Local .terraform directories
 **/.terraform/*
 **/.terraform-*/

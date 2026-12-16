@@ -1,6 +1,6 @@
-# Publishes a release on tags v*. Needs the GPG_PRIVATE_KEY and PASSPHRASE
-# secrets; register the public key with registry.opentofu.org and
-# registry.terraform.io before the first release.
+# On a v* tag: runs the tests, then builds every platform with GoReleaser and
+# creates a draft GitHub release with the zips and SHA256SUMS. Check the draft
+# and publish it by hand. Releases go to GitHub only, not to a registry.
 name: release
 on:
   push:
@@ -8,7 +8,10 @@ on:
 permissions:
   contents: write
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
   goreleaser:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,15 +20,9 @@ jobs:
       - uses: jdx/mise-action@v2
         with:
           install_args: go
-      - id: import_gpg
-        uses: crazy-max/ghaction-import-gpg@v6
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.PASSPHRASE }}
       - uses: goreleaser/goreleaser-action@v6
         with:
           version: "~> v2"
           args: release --clean
         env:
-          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

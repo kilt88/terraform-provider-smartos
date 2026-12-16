@@ -13,6 +13,37 @@ This is a fork of
 (itself the successor of john-terrell/terraform-provider-smartos), ported to
 the Terraform plugin framework.
 
+## Installing
+
+Releases are published on
+[GitHub](https://github.com/kilt88/terraform-provider-smartos/releases)
+only, not in the Terraform or OpenTofu registry. Download the zip for your
+platform and put it, still zipped, in a local mirror folder. Terraform and
+OpenTofu each look up `kilt88/smartos` under their own registry's name, so use
+the folder for the CLI you run (or both):
+
+```sh
+v=0.1.0 platform=linux_amd64   # darwin_arm64, freebsd_amd64, solaris_amd64 (SmartOS), ...
+zip=terraform-provider-smartos_${v}_${platform}.zip
+curl -LO https://github.com/kilt88/terraform-provider-smartos/releases/download/v$v/$zip
+for r in registry.terraform.io registry.opentofu.org; do
+  mkdir -p ~/.terraform.d/plugins/$r/kilt88/smartos
+  cp $zip ~/.terraform.d/plugins/$r/kilt88/smartos/
+done
+```
+
+On Windows the folder is `%APPDATA%\terraform.d\plugins`. Then
+`tofu init` or `terraform init` installs it from there. It reports the
+provider as "unauthenticated" because releases are not GPG-signed: check the
+download against the release's `SHA256SUMS` file instead. If your CLI
+configuration has a `provider_installation` block, add a `filesystem_mirror`
+for that folder to it, because the default search then no longer applies.
+
+The lock file records the hash only for the platform you installed. If the
+same configuration is used on other platforms, put those zips in the mirror
+too and run `tofu providers lock -fs-mirror=$HOME/.terraform.d/plugins
+-platform=linux_amd64 -platform=darwin_arm64` (and so on).
+
 ## Usage
 
 ```hcl
