@@ -41,3 +41,5 @@ override.tf.json
 .terraformrc
 terraform.rc
 terraform
+# release README for the provider zips (scripts/release-readme.sh)
+/.release/
