@@ -105,6 +105,9 @@ configurations, from one zone to a multi-node fleet, explained in two guides:
 a provider per node. Attribute names follow the PROPERTIES section of
 [vmadm(8)](https://smartos.org/man/8/vmadm).
 
+Each release also has `terraform-provider-smartos_<version>_docs.zip`, with
+this README, `docs/` and `examples/`, to read offline.
+
 ## Upgrading from the CoolpeopleNetworks provider
 
 - Source address: `kilt88/smartos`. Move existing state with
