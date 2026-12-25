@@ -44,6 +44,13 @@ same configuration is used on other platforms, put those zips in the mirror
 too and run `tofu providers lock -fs-mirror=$HOME/.terraform.d/plugins
 -platform=linux_amd64 -platform=darwin_arm64` (and so on).
 
+OpenTofu and Terraform write the provider into the lock file under different
+names (`registry.opentofu.org/kilt88/smartos` and
+`registry.terraform.io/kilt88/smartos`). If both run `init` in the same
+folder, each replaces the other's entry, and the other CLI then stops with
+"no version is selected" until it runs `init -upgrade`. Use one CLI per
+folder, or run `init -upgrade` after switching.
+
 ## Usage
 
 ```hcl
