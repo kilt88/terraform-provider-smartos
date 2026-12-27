@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -31,6 +33,17 @@ type Image struct {
 	UUID    string
 	Name    string
 	Version string
+	// Type is the manifest's type: zone-dataset, lx-dataset, zvol and so on.
+	Type string
+	// PublishedAt is the manifest's published_at, an RFC 3339 time, or "".
+	PublishedAt string
+}
+
+// ImageQuery selects an image by name and either an exact version or the
+// most recently published one, optionally of one type.
+type ImageQuery struct {
+	Name, Version, Type string
+	MostRecent          bool
 }
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -495,45 +508,88 @@ func (c *Client) imageKernelVersion(ctx context.Context, node, id string) (strin
 	return kv, nil
 }
 
-// FindImage looks up an image by name and version, first among installed
-// images and then among those the node's image sources offer. It returns
-// ErrNotFound when neither has it. It does not import the image.
-func (c *Client) FindImage(ctx context.Context, node, name, version string) (*Image, error) {
-	filter := shellQuote("name="+name) + " " + shellQuote("version="+version)
+// FindImage looks up an image, first among installed images and then among
+// those the node's image sources offer. For an exact version it stops at the
+// first that has it; for the most recent it compares both by published_at,
+// preferring the installed copy of the same image. It returns ErrNotFound
+// when neither has a match, and an error when the matches are of more than
+// one type and q.Type is unset. It does not import the image.
+func (c *Client) FindImage(ctx context.Context, node string, q ImageQuery) (*Image, error) {
+	filter := shellQuote("name=" + q.Name)
+	if !q.MostRecent {
+		filter += " " + shellQuote("version="+q.Version)
+	}
+	if q.Type != "" {
+		filter += " " + shellQuote("type="+q.Type)
+	}
+	var found []Image
 	for _, cmd := range []string{"imgadm list -j ", "imgadm avail -j "} {
 		out, err := c.run(ctx, node, cmd+filter, nil)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", strings.TrimSpace(cmd), err)
 		}
-		img, err := firstImage(out)
+		imgs, err := parseImages(out)
 		if err != nil {
 			return nil, fmt.Errorf("parsing %s output: %w", strings.TrimSpace(cmd), err)
 		}
-		if img != nil {
-			return img, nil
+		found = append(found, imgs...)
+		if !q.MostRecent && len(found) > 0 {
+			break
 		}
 	}
-	return nil, ErrNotFound
+	if len(found) == 0 {
+		return nil, ErrNotFound
+	}
+	if q.Type == "" {
+		var types []string
+		for _, img := range found {
+			if !slices.Contains(types, img.Type) {
+				types = append(types, img.Type)
+			}
+		}
+		if len(types) > 1 {
+			slices.Sort(types)
+			return nil, fmt.Errorf("images named %s are of several types (%s): set type to choose one", q.Name, strings.Join(types, ", "))
+		}
+	}
+	best := found[0]
+	if q.MostRecent {
+		for _, img := range found[1:] {
+			if publishedAt(img).After(publishedAt(best)) {
+				best = img
+			}
+		}
+	}
+	return &best, nil
 }
 
-func firstImage(out []byte) (*Image, error) {
+// publishedAt parses an image's published_at; unset or invalid is the zero time.
+func publishedAt(img Image) time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, img.PublishedAt)
+	return t
+}
+
+func parseImages(out []byte) ([]Image, error) {
 	out = bytes.TrimSpace(out)
 	if len(out) == 0 {
 		return nil, nil
 	}
 	var entries []struct {
 		Manifest struct {
-			UUID    string `json:"uuid"`
-			Name    string `json:"name"`
-			Version string `json:"version"`
+			UUID        string `json:"uuid"`
+			Name        string `json:"name"`
+			Version     string `json:"version"`
+			Type        string `json:"type"`
+			PublishedAt string `json:"published_at"`
 		} `json:"manifest"`
 	}
 	if err := json.Unmarshal(out, &entries); err != nil {
 		return nil, err
 	}
-	if len(entries) == 0 {
-		return nil, nil
+	imgs := make([]Image, 0, len(entries))
+	for _, e := range entries {
+		m := e.Manifest
+		imgs = append(imgs, Image{UUID: m.UUID, Name: m.Name, Version: m.Version, Type: m.Type, PublishedAt: m.PublishedAt})
 	}
-	m := entries[0].Manifest
-	return &Image{UUID: m.UUID, Name: m.Name, Version: m.Version}, nil
+	return imgs, nil
 }
