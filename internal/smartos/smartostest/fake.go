@@ -16,6 +16,9 @@ import (
 // Image is an image a fake node can list or import.
 type Image struct {
 	UUID, Name, Version string
+	// Type is the manifest's type (zone-dataset, lx-dataset, zvol), and
+	// PublishedAt its published_at.
+	Type, PublishedAt string
 	// KernelVersion is the kernel_version tag of an lx image.
 	KernelVersion string
 	// DiskDriver and NICDriver are an HVM image's disk_driver and nic_driver.
@@ -36,6 +39,12 @@ func (img Image) manifest() map[string]any {
 		tags["org.smartos:cloudinit_datasource"] = "nocloud"
 	}
 	m := map[string]any{"uuid": img.UUID, "name": img.Name, "version": img.Version, "tags": tags}
+	if img.Type != "" {
+		m["type"] = img.Type
+	}
+	if img.PublishedAt != "" {
+		m["published_at"] = img.PublishedAt
+	}
 	if img.DiskDriver != "" {
 		m["disk_driver"] = img.DiskDriver
 	}
@@ -625,8 +634,9 @@ func listImages(images map[string]Image, filters []string) ([]byte, []byte, erro
 	}
 	out := []map[string]any{}
 	for _, img := range images {
-		if (want["name"] == "" || want["name"] == img.Name) && (want["version"] == "" || want["version"] == img.Version) {
-			out = append(out, map[string]any{"manifest": map[string]any{"uuid": img.UUID, "name": img.Name, "version": img.Version}})
+		if (want["name"] == "" || want["name"] == img.Name) && (want["version"] == "" || want["version"] == img.Version) &&
+			(want["type"] == "" || want["type"] == img.Type) {
+			out = append(out, map[string]any{"manifest": img.manifest()})
 		}
 	}
 	b, _ := json.Marshal(out)

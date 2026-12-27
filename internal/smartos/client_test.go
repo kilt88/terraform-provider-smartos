@@ -184,24 +184,71 @@ func TestFindImage(t *testing.T) {
 	ctx := context.Background()
 	c, fake := newClient()
 
-	img, err := c.FindImage(ctx, "gz1", "base-64-lts", "24.4.1")
+	img, err := c.FindImage(ctx, "gz1", smartos.ImageQuery{Name: "base-64-lts", Version: "24.4.1"})
 	if err != nil || img.UUID != imageUUID {
 		t.Fatalf("FindImage = %+v, %v", img, err)
 	}
 	if _, ok := fake.Nodes["gz1"].Installed[imageUUID]; ok {
 		t.Error("FindImage imported the image")
 	}
-	if _, err := c.FindImage(ctx, "gz1", "nope", "1"); !errors.Is(err, smartos.ErrNotFound) {
+	if _, err := c.FindImage(ctx, "gz1", smartos.ImageQuery{Name: "nope", Version: "1"}); !errors.Is(err, smartos.ErrNotFound) {
 		t.Errorf("missing image: %v", err)
 	}
 }
 
 func TestFindImageQuotesArguments(t *testing.T) {
 	c, fake := newClient()
-	_, _ = c.FindImage(context.Background(), "gz1", "x'; rm -rf / #", "1")
+	_, _ = c.FindImage(context.Background(), "gz1", smartos.ImageQuery{Name: "x'; rm -rf / #", Version: "1", Type: "zvol'x"})
 	cmd := fake.Commands[0]
-	if !strings.Contains(cmd, `'name=x'"'"'; rm -rf / #'`) {
+	if !strings.Contains(cmd, `'name=x'"'"'; rm -rf / #'`) || !strings.Contains(cmd, `'type=zvol'"'"'x'`) {
 		t.Errorf("command not quoted: %s", cmd)
+	}
+}
+
+func TestFindImageMostRecent(t *testing.T) {
+	ctx := context.Background()
+	c, fake := newClient()
+	img := func(id, version, typ, published string) smartostest.Image {
+		return smartostest.Image{UUID: id, Name: "debian-12", Version: version, Type: typ, PublishedAt: published}
+	}
+	const (
+		lxOld   = "00000000-0000-4000-8000-000000000001"
+		lxNew   = "00000000-0000-4000-8000-000000000002"
+		zvolOld = "00000000-0000-4000-8000-000000000003"
+		zvolNew = "00000000-0000-4000-8000-000000000004"
+	)
+	fake.AddAvailableImage("gz1", img(lxOld, "20250120", "lx-dataset", "2025-01-20T19:39:12Z"))
+	fake.AddAvailableImage("gz1", img(lxNew, "20250407", "lx-dataset", "2025-04-07T15:38:28.5Z"))
+	fake.AddAvailableImage("gz1", img(zvolOld, "20260121", "zvol", "2026-01-21T14:17:23Z"))
+	fake.AddAvailableImage("gz1", img(zvolNew, "20260430", "zvol", "2026-04-30T20:03:46Z"))
+	// An older image installed: the newer one offered still wins.
+	fake.Nodes["gz1"].Installed[zvolOld] = img(zvolOld, "20260121", "zvol", "2026-01-21T14:17:23Z")
+
+	for _, tc := range []struct{ typ, want string }{{"lx-dataset", lxNew}, {"zvol", zvolNew}} {
+		got, err := c.FindImage(ctx, "gz1", smartos.ImageQuery{Name: "debian-12", Type: tc.typ, MostRecent: true})
+		if err != nil || got.UUID != tc.want || got.Type != tc.typ {
+			t.Errorf("most recent %s = %+v, %v; want %s", tc.typ, got, err, tc.want)
+		}
+	}
+	if _, err := c.FindImage(ctx, "gz1", smartos.ImageQuery{Name: "debian-12", MostRecent: true}); err == nil ||
+		!strings.Contains(err.Error(), "several types (lx-dataset, zvol)") {
+		t.Errorf("no type, mixed types: %v", err)
+	}
+	// An exact version needs no type when only one type has it.
+	if got, err := c.FindImage(ctx, "gz1", smartos.ImageQuery{Name: "debian-12", Version: "20250407"}); err != nil || got.UUID != lxNew {
+		t.Errorf("exact = %+v, %v", got, err)
+	}
+	// Exact lookups stop at installed images; most recent always asks the sources.
+	fake.Commands = nil
+	_, _ = c.FindImage(ctx, "gz1", smartos.ImageQuery{Name: "debian-12", Version: "20260121"})
+	if len(fake.Commands) != 1 {
+		t.Errorf("exact lookup of an installed image ran %q", fake.Commands)
+	}
+	if _, err := c.FindImage(ctx, "gz1", smartos.ImageQuery{Name: "nope", MostRecent: true}); !errors.Is(err, smartos.ErrNotFound) {
+		t.Errorf("missing image: %v", err)
+	}
+	if _, ok := fake.Nodes["gz1"].Installed[zvolNew]; ok {
+		t.Error("FindImage imported the image")
 	}
 }
 

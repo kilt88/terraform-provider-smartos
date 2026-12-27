@@ -513,6 +513,73 @@ data "smartos_image" "x" {
 	})
 }
 
+func TestImageMostRecent(t *testing.T) {
+	f := newFake()
+	const older, newer, lx = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b", "00000000-0000-4000-8000-00000000000c"
+	f.AddAvailableImage("gz1", smartostest.Image{UUID: older, Name: "ubuntu-26.04", Version: "20260101", Type: "zvol", PublishedAt: "2026-01-01T00:00:00Z"})
+	f.AddAvailableImage("gz1", smartostest.Image{UUID: newer, Name: "ubuntu-26.04", Version: "20260601", Type: "zvol", PublishedAt: "2026-06-01T00:00:00Z"})
+	f.AddAvailableImage("gz1", smartostest.Image{UUID: lx, Name: "ubuntu-26.04", Version: "20261001", Type: "lx-dataset", PublishedAt: "2026-10-01T00:00:00Z"})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories(f),
+		Steps: []resource.TestStep{{
+			Config: providerBlock + `
+data "smartos_image" "vm" {
+  node_name   = "gz1"
+  name        = "ubuntu-26.04"
+  type        = "zvol"
+  most_recent = true
+}
+data "smartos_image" "exact" {
+  node_name = "gz1"
+  name      = "ubuntu-26.04"
+  version   = "20260101"
+}
+`,
+			ConfigStateChecks: []statecheck.StateCheck{
+				statecheck.ExpectKnownValue("data.smartos_image.vm", tfjsonpath.New("id"), knownvalue.StringExact(newer)),
+				statecheck.ExpectKnownValue("data.smartos_image.vm", tfjsonpath.New("version"), knownvalue.StringExact("20260601")),
+				statecheck.ExpectKnownValue("data.smartos_image.vm", tfjsonpath.New("published_at"), knownvalue.StringExact("2026-06-01T00:00:00Z")),
+				statecheck.ExpectKnownValue("data.smartos_image.exact", tfjsonpath.New("id"), knownvalue.StringExact(older)),
+				statecheck.ExpectKnownValue("data.smartos_image.exact", tfjsonpath.New("type"), knownvalue.StringExact("zvol")),
+			},
+		}, {
+			Config: providerBlock + `
+data "smartos_image" "x" {
+  node_name   = "gz1"
+  name        = "ubuntu-26.04"
+  most_recent = true
+}
+`,
+			ExpectError: regexp.MustCompile(`several types \(lx-dataset, zvol\): set type`),
+		}},
+	})
+}
+
+func TestImageSelectionInvalid(t *testing.T) {
+	for name, tc := range map[string]struct{ attrs, err string }{
+		"both":     {`version = "1"` + "\n" + `most_recent = true`, "Set either version or most_recent"},
+		"neither":  {``, "Set version, or most_recent = true"},
+		"false":    {`most_recent = false`, "Set version, or most_recent = true"},
+		"bad type": {`version = "1"` + "\n" + `type = "bhyve"`, "value must be one of"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: factories(newFake()),
+				Steps: []resource.TestStep{{
+					Config: providerBlock + `
+data "smartos_image" "x" {
+  node_name = "gz1"
+  name      = "base-64-lts"
+  ` + tc.attrs + `
+}
+`,
+					ExpectError: regexp.MustCompile(tc.err),
+				}},
+			})
+		})
+	}
+}
+
 func TestProviderRequiresKnownHosts(t *testing.T) {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
